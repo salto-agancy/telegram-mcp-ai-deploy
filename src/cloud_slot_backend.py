@@ -29,7 +29,13 @@ from telethon.errors import (
 from telethon.extensions import BinaryReader
 from telethon.sessions import StringSession
 from telethon.tl.functions.messages import GetDialogFiltersRequest
-from telethon.tl.types import PeerChannel
+from telethon.tl.types import (
+    ChannelForbidden,
+    ChatEmpty,
+    ChatForbidden,
+    PeerChannel,
+    UserEmpty,
+)
 
 from src.cloud_folder_acl import (
     folder_fingerprint,
@@ -72,6 +78,14 @@ class SlotTelegram(TelegramChat):
         if public:
             return "public", public.group(1)
         raise ValueError
+
+    @staticmethod
+    def readable_peer(entity, *, private=False):
+        if isinstance(entity, (ChannelForbidden, ChatEmpty, ChatForbidden, UserEmpty)) or getattr(entity, "deleted", False):
+            raise ValueError
+        if private and getattr(entity, "left", False):
+            raise ValueError
+        return utils.get_input_peer(entity)
 
     def client(self, session=""):
         return TelegramClient(StringSession(session), int(os.environ["TELEGRAM_API_ID"]),
@@ -147,10 +161,14 @@ class SlotTelegram(TelegramChat):
             return {"step": "access", "folders": folders, "chats": chats}
 
         async def view():
+            def offline(notice):
+                return {"step": "access", "folders": [{"id": i, "name": "Папка " + i, "enabled": True}
+                        for i in state.get("folders", {})], "chats": [{"id": i, "name": "Чат " + i}
+                        for i in state["peers"]], "notice": notice}
+
             remaining = math.ceil(self.access_retry_at - time.monotonic())
             if remaining > 0:
-                return {"step": "access", "folders": [], "chats": [{"id": i, "name": "Чат " + i}
-                        for i in state["peers"]], "notice": f"Telegram попросил подождать ещё {remaining} сек."}
+                return offline(f"Telegram попросил подождать ещё {remaining} сек.")
             try:
                 return await self.run(state, snapshot)
             except FloodWaitError as exc:
@@ -158,8 +176,7 @@ class SlotTelegram(TelegramChat):
                 notice = f"Telegram попросил подождать {exc.seconds} сек. Затем обновите список."
             except (OSError, RPCError):
                 notice = "Telegram временно недоступен. Обновите список позже."
-            return {"step": "access", "folders": [], "chats": [{"id": i, "name": "Чат " + i}
-                    for i in state["peers"]], "notice": notice}
+            return offline(notice)
 
         if action in {"access", "folders"}:
             self.pending = None
@@ -190,7 +207,7 @@ class SlotTelegram(TelegramChat):
             kind, target = self.input_link(value)
             if kind == "public":
                 async def resolve(client):
-                    return utils.get_input_peer(await client.get_entity(target))
+                    return self.readable_peer(await client.get_entity(target))
                 peer = await self.run(state, resolve)
                 state["peers"][str(utils.get_peer_id(peer))] = b64encode(bytes(peer)).decode()
                 self.save_state(key, state)
@@ -201,7 +218,7 @@ class SlotTelegram(TelegramChat):
                     peers = peer_map(getattr(folder, "pinned_peers", []) + getattr(folder, "include_peers", []), user)
                     if target in peers:
                         entity = await client.get_entity(peers[target])
-                        peer = utils.get_input_peer(entity)
+                        peer = self.readable_peer(entity, private=True)
                         if str(utils.get_peer_id(peer)) != target:
                             raise ValueError
                         return peer
@@ -228,6 +245,7 @@ class SlotTelegram(TelegramChat):
                 return {"step": "link_search", "notice": f"Telegram попросил подождать {exc.seconds} сек."}
             for dialog in dialogs:
                 if str(dialog.id) == pending["target"] and dialog.input_entity:
+                    self.readable_peer(dialog.entity, private=True)
                     state["peers"][pending["target"]] = b64encode(bytes(utils.get_input_peer(dialog.input_entity))).decode()
                     self.save_state(key, state)
                     self.pending = None

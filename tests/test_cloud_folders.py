@@ -12,6 +12,7 @@ from telethon import utils
 from telethon.errors import FloodWaitError
 from telethon.tl.functions.account import GetNotifySettingsRequest
 from telethon.tl.types import (
+    ChannelForbidden,
     DialogFilter,
     InputPeerChannel,
     PeerNotifySettings,
@@ -294,7 +295,7 @@ async def test_private_link_search_resumes_after_flood_wait(tmp_path, monkeypatc
             if start == 50 and calls.count(50) == 1:
                 raise FloodWaitError(request=None, capture=60)
             peers = [InputPeerChannel(i, 7) for i in range(1, 51)] if start == 0 else [target]
-            return [SimpleNamespace(id=utils.get_peer_id(peer), input_entity=peer,
+            return [SimpleNamespace(id=utils.get_peer_id(peer), input_entity=peer, entity=peer,
                                     message=SimpleNamespace(id=i), date=None)
                     for i, peer in enumerate(peers, start + 1)]
 
@@ -313,3 +314,49 @@ async def test_private_link_search_resumes_after_flood_wait(tmp_path, monkeypatc
     result = await telegram.configure(key, 1, "link_more", None)
     assert result["step"] == "access" and calls == [0, 50, 50]
     assert str(utils.get_peer_id(target)) in telegram.state(key)["peers"]
+
+
+@pytest.mark.asyncio
+async def test_forbidden_private_chat_is_not_added(tmp_path, monkeypatch):
+    peer = InputPeerChannel(12345, 99)
+    f = folder()
+    f.include_peers = [peer]
+    telegram = SlotTelegram(tmp_path / "session.aes", 1)
+    key = secrets.token_bytes(32)
+    telegram.encrypted.write(key, json.dumps({"user": 1, "session": "fixture", "peers": {}}).encode())
+
+    class Client:
+        async def __call__(self, request):
+            return SimpleNamespace(filters=[f])
+
+        async def get_entity(self, value):
+            return ChannelForbidden(12345, 99, "Недоступный чат")
+
+    async def run(state, operation):
+        return await operation(Client())
+
+    monkeypatch.setattr(telegram, "run", run)
+    with pytest.raises(ValueError):
+        await telegram.configure(key, 1, "link_add", "https://t.me/c/12345/8")
+    assert not telegram.state(key)["peers"]
+
+
+@pytest.mark.asyncio
+async def test_folder_access_remains_visible_and_removable_during_flood_wait(tmp_path, monkeypatch):
+    f = folder()
+    telegram = SlotTelegram(tmp_path / "session.aes", 1)
+    key = secrets.token_bytes(32)
+    telegram.encrypted.write(key, json.dumps({"user": 1, "session": "fixture", "peers": {},
+                                             "folders": {"2": folder_fingerprint(f)}}).encode())
+    calls = []
+
+    async def run(state, operation):
+        calls.append("network")
+        raise FloodWaitError(request=None, capture=60)
+
+    monkeypatch.setattr(telegram, "run", run)
+    result = await telegram.configure(key, 1, "access", None)
+    assert result["folders"][0]["enabled"] and "60 сек" in result["notice"]
+    result = await telegram.configure(key, 1, "folder_remove", "2")
+    assert not result["folders"] and not telegram.state(key)["folders"]
+    assert calls == ["network"]
