@@ -88,6 +88,13 @@ def oauth_request(client):
             "code_challenge": encode(hashlib.sha256(verifier.encode()).digest()), "code_challenge_method": "S256"}, verifier
 
 
+def test_more_chat_choices_passes_through_mini_app(community):
+    create_app, mini_call, _ = community
+    with TestClient(create_app(slot_step="chats"), base_url=ISSUER) as http:
+        response = mini_call(http, "more", [])
+        assert response.status_code == 200 and response.json()["step"] == "chats"
+
+
 def test_human_origin_can_authorize_but_cannot_register(community, monkeypatch):
     create_app, _, _ = community
     monkeypatch.setenv("CLOUD_TRUSTED_PROXY_IP", "192.0.2.1")

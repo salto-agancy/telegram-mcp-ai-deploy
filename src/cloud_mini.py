@@ -128,7 +128,7 @@ class MiniApp:
 
     async def action(self, slot, key, user, start_param, action, value):
         management = {"api_key", "detach", "decision"}
-        if action not in {"status", "phone", "code", "password", "chats", "edit", "delete"} | management:
+        if action not in {"status", "phone", "code", "password", "chats", "edit", "more", "delete"} | management:
             raise ValueError
         reply = await self.call(slot, key, "/setup", {"action": "status" if action in management else action, "user_id": user, "value": value})
         result = reply.json()

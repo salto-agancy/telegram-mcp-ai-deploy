@@ -100,6 +100,10 @@ function render(data) {
     button('Выбрать чаты', () => api('edit')).className = 'primary';
   } else if (data.step === 'chats') {
     heading('Выберите чаты');
+    if (data.notice) show('p', data.notice);
+    if (data.has_more) show('p', 'Поиск работает по загруженным чатам. Для остальных нажмите «Загрузить ещё».');
+    if (data.selected?.some(id => !data.choices.some(([item]) => item === id)))
+      show('p', 'Ранее разрешённые чаты вне списка остаются разрешёнными. Загрузите их, чтобы изменить выбор.');
     const filter = show('input', '', {type:'search', placeholder:'Поиск чатов', ariaLabel:'Поиск чатов'});
     const list = show('div', '');
     const inputs = data.choices.map(([id,title]) => {
@@ -109,6 +113,7 @@ function render(data) {
       return [row, box, title.toLocaleLowerCase()];
     });
     filter.oninput = () => { for (const [row,,title] of inputs) row.hidden = !title.includes(filter.value.toLocaleLowerCase()); };
+    if (data.has_more) button('Загрузить ещё', () => api('more', inputs.filter(([,box])=>box.checked).map(([,box])=>box.value)));
     show('p','Сообщения проходят через сервер владельца и выбранный вами ИИ-сервис. Переписки не сохраняются. Подключение на ваш риск. Отключить можно в любой момент');
     button('Разрешить чтение выбранных чатов', () => api('chats', inputs.filter(([,box])=>box.checked).map(([,box])=>box.value)));
   } else if (data.step === 'connected' || data.step === 'login_closed') {

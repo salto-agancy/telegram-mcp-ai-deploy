@@ -5,6 +5,7 @@ import json
 import math
 import os
 import re
+import time
 from base64 import b64decode, b64encode
 from contextlib import suppress
 from typing import Annotated
@@ -53,6 +54,44 @@ class SlotTelegram(TelegramChat):
             for d in dialogs if d.input_entity
         }
 
+    def choice_page(self, pending, notice=None):
+        result = {"step": "chats", "choices": [(i, c[0]) for i, c in pending["choices"].items()],
+                  "selected": pending["selected"], "has_more": pending["has_more"]}
+        if notice:
+            result["notice"] = notice
+        return result
+
+    async def load_choices(self, state, pending):
+        remaining = math.ceil(pending.get("retry_at", 0) - time.monotonic())
+        if remaining > 0:
+            return self.choice_page(pending, f"Telegram попросил подождать ещё {remaining} сек.")
+
+        stage = "connect"
+
+        async def page(client):
+            nonlocal stage
+            stage = "dialogs"
+            return await client.get_dialogs(limit=50, **pending.get("offset", {}))
+
+        try:
+            dialogs = await self.run(state, page)
+        except FloodWaitError as exc:
+            print(f"cloud_status={stage}_flood_wait", flush=True)
+            pending["retry_at"] = time.monotonic() + exc.seconds
+            return self.choice_page(pending, f"Telegram попросил подождать {exc.seconds} сек.")
+        for dialog in dialogs:
+            if dialog.input_entity:
+                pending["choices"][str(dialog.id)] = (
+                    dialog.name or str(dialog.id), b64encode(bytes(utils.get_input_peer(dialog.input_entity))).decode())
+        pending["has_more"] = len(dialogs) == 50
+        if pending["has_more"]:
+            last = next((d for d in reversed(dialogs) if d.message and d.input_entity), None)
+            if last is None:
+                return self.choice_page(pending, "Остальные чаты временно недоступны. Попробуйте позже.")
+            pending["offset"] = {"offset_date": last.date, "offset_id": last.message.id,
+                                 "offset_peer": utils.get_input_peer(last.input_entity), "ignore_pinned": True}
+        return self.choice_page(pending)
+
     async def configuration(self, request):
         data = await request.json()
         action, user = data["action"], data["user_id"]
@@ -91,7 +130,7 @@ class SlotTelegram(TelegramChat):
             if pending:
                 result = {"step": pending["step"]}
                 if pending["step"] == "chats":
-                    result["choices"] = [(i, c[0]) for i, c in pending["choices"].items()]
+                    return self.choice_page(pending)
                 return result
             return {"step": ("connected" if state["peers"] else "authenticated") if state else "phone"}
         if action == "delete":
@@ -109,16 +148,22 @@ class SlotTelegram(TelegramChat):
             self.encrypted.write(key, json.dumps(state).encode())
         if action == "edit" and state:
             pending = {"user": user, "step": "chats", "session": state["session"],
-                       "choices": await self.run(state, self.choices)}
+                       "choices": {}, "selected": list(state["peers"]),
+                       "existing_peers": state["peers"], "has_more": True}
             self.pending = pending
             asyncio.get_running_loop().call_later(300, self.expire, pending)
-            return {"step": "chats", "choices": [(i, c[0]) for i, c in pending["choices"].items()],
-                    "selected": list(state["peers"])}
+            return await self.load_choices(state, pending)
+        if action == "more" and state and pending and pending["step"] == "chats" and pending["has_more"]:
+            if not isinstance(value, list) or any(i not in pending["choices"] for i in value):
+                raise ValueError
+            pending["selected"] = [i for i in pending["selected"] if i not in pending["choices"]] + value
+            return await self.load_choices(state, pending)
         if action == "chats" and pending and pending["step"] == action:
             choices = pending["choices"]
             if not isinstance(value, list) or not value or any(i not in choices for i in value):
                 raise ValueError
-            state = {"user": user, "session": pending["session"], "peers": {i: choices[i][1] for i in value}}
+            unseen = {i: peer for i, peer in pending.get("existing_peers", {}).items() if i not in choices}
+            state = {"user": user, "session": pending["session"], "peers": {**unseen, **{i: choices[i][1] for i in value}}}
             self.encrypted.write(key, json.dumps(state).encode())
             self.pending = None
             return {"step": "connected"}
@@ -172,11 +217,10 @@ class SlotTelegram(TelegramChat):
                 await client.log_out()
                 return {"step": "phone", "error": "Используйте тот же аккаунт, в котором открыт бот."}
             session = save_session()
-            choices = await self.choices(client)
             user = pending["user"]
             pending.clear()
-            pending.update(user=user, session=session, step="chats", choices=choices)
-            return {"step": "chats", "choices": [(i, c[0]) for i, c in choices.items()]}
+            pending.update(user=user, session=session, step="authenticated")
+            return {"step": "authenticated"}
         except SessionPasswordNeededError:
             pending["step"] = "password"
             return {"step": "password"}

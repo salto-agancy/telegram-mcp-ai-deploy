@@ -698,7 +698,7 @@ setTimeout(()=>{if(title.textContent!=='Подключить Telegram'||!nodes.s
         launch = http.post("/app/api/session", headers={"origin": ISSUER,
                            "x-telegram-init-data": str(httpx.QueryParams(fields))})
         assert launch.status_code == 200 and launch.json()["nonce"]
-        for action in ("status", "phone", "code", "password", "chats", "decision"):
+        for action in ("status", "phone", "code", "password", "chats", "more", "decision"):
             response = http.post(f"/app/api/{action}", headers={"origin": ISSUER, "x-cloud-nonce": "invalid"},
                                  json={"proof": "0" * 64, "value": None})
             assert response.status_code == 403

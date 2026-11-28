@@ -169,8 +169,9 @@ async def test_successful_login_is_saved_before_flood_wait(tmp_path, monkeypatch
             calls.append("sign_in")
             return SimpleNamespace(id=123)
 
-        async def get_dialogs(self):
+        async def get_dialogs(self, **kwargs):
             assert telegram.state(key)["session"] == "fictional-session"
+            calls.append("dialogs")
             raise FloodWaitError(request=None, capture=121)
 
     client = FakeClient()
@@ -184,8 +185,7 @@ async def test_successful_login_is_saved_before_flood_wait(tmp_path, monkeypatch
                        "headers": [(b"x-cloud-session-key", encode(key).encode())]}, receive)
     response = await telegram.configuration(request)
     result = json.loads(response.body)
-    assert response.status_code == 429
-    assert result["step"] == "authenticated" and "3 мин" in result["error"]
+    assert response.status_code == 200 and result["step"] == "authenticated"
     assert b"fictional-session" not in telegram.encrypted.path.read_bytes()
     assert (await telegram.configure(key, 123, "status", None))["step"] == "authenticated"
     with pytest.raises(ValueError):
@@ -193,6 +193,56 @@ async def test_successful_login_is_saved_before_flood_wait(tmp_path, monkeypatch
     assert calls == ["sign_in"]
     restarted = SlotTelegram(telegram.encrypted.path, 1)
     assert (await restarted.configure(key, 123, "status", None))["step"] == "authenticated"
+    telegram.client = lambda *args: client
+    result = await telegram.configure(key, 123, "edit", None)
+    assert result["step"] == "chats" and "121 сек" in result["notice"]
+    result = await telegram.configure(key, 123, "more", [])
+    assert "сек" in result["notice"] and calls == ["sign_in", "dialogs"]
+
+
+@pytest.mark.asyncio
+async def test_chat_choices_are_paged_and_selection_survives(tmp_path):
+    from telethon.errors import FloodWaitError
+    from telethon.tl.types import InputPeerUser
+
+    telegram = SlotTelegram(tmp_path / "session.aes", 1)
+    key = secrets.token_bytes(32)
+    telegram.encrypted.write(key, json.dumps({"user": 123, "session": "fixture", "peers": {}}).encode())
+    calls = []
+
+    class FakeClient:
+        async def connect(self):
+            pass
+
+        async def disconnect(self):
+            pass
+
+        async def get_dialogs(self, limit, **kwargs):
+            assert limit == 50
+            start = kwargs.get("offset_id", 0)
+            calls.append(start)
+            if start == 50 and calls.count(50) == 1:
+                raise FloodWaitError(request=None, capture=60)
+            return [SimpleNamespace(id=i, name=f"Чат {i}", input_entity=InputPeerUser(i, 7),
+                                    message=SimpleNamespace(id=i), date=None)
+                    for i in range(start + 1, min(start + 51, 121))]
+
+    telegram.client = lambda *args: FakeClient()
+    first = await telegram.configure(key, 123, "edit", None)
+    assert len(first["choices"]) == 50 and first["has_more"]
+    limited = await telegram.configure(key, 123, "more", ["1"])
+    assert len(limited["choices"]) == 50 and "60 сек" in limited["notice"]
+    await telegram.configure(key, 123, "more", ["1"])
+    assert calls == [0, 50]
+    telegram.pending["retry_at"] = 0
+    second = await telegram.configure(key, 123, "more", ["1"])
+    assert len(second["choices"]) == 100 and second["selected"] == ["1"]
+    third = await telegram.configure(key, 123, "more", ["1", "51"])
+    assert len(third["choices"]) == 120 and not third["has_more"]
+    assert third["selected"] == ["1", "51"] and calls == [0, 50, 50, 100]
+    assert await telegram.configure(key, 123, "chats", ["1", "51"]) == {"step": "connected"}
+    assert set(telegram.state(key)["peers"]) == {"1", "51"}
+    assert "Чат".encode() not in telegram.encrypted.path.read_bytes()
 
 
 @pytest.mark.asyncio
