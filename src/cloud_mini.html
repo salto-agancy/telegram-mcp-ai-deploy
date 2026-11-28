@@ -112,7 +112,7 @@ function render(data) {
       show('button', 'Убрать', {onclick:()=>api('peer_remove', chat.id)}, row);
     }
     show('p', 'Папки Telegram');
-    show('p', 'Новые чаты папки автоматически доступны ИИ. После удаления из папки чат останется доступен, только если добавлен отдельно.');
+    show('p', 'Новые чаты папки автоматически доступны ИИ. Удаление из всех выбранных папок закроет доступ, если чат не добавлен отдельно.');
     for (const folder of data.folders ?? []) {
       const row = show('p', folder.name + ' ');
       show('button', folder.enabled ? 'Отключить' : 'Подключить',
