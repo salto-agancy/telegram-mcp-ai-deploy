@@ -98,7 +98,7 @@ async def test_telegram_account_must_match(tmp_path):
             pass
 
         async def sign_in(self, **data):
-            pass
+            return SimpleNamespace(id=456)
 
         async def get_me(self):
             return SimpleNamespace(id=456)
@@ -143,6 +143,118 @@ async def test_password_failure_and_expired_login_are_distinct(tmp_path, monkeyp
     assert response.status_code == 400
     assert "Telegram не принял пароль" in response.body.decode()
     assert b"fictional" not in response.body
+
+
+@pytest.mark.asyncio
+async def test_successful_login_is_saved_before_flood_wait(tmp_path, monkeypatch):
+    from starlette.requests import Request
+    from telethon.errors import FloodWaitError
+
+    from src.cloud_secure import encode
+
+    telegram = SlotTelegram(tmp_path / "session.aes", 1)
+    key = secrets.token_bytes(32)
+    calls = []
+
+    class FakeClient:
+        session = SimpleNamespace(save=lambda: "fictional-session")
+
+        async def connect(self):
+            pass
+
+        async def disconnect(self):
+            pass
+
+        async def sign_in(self, **data):
+            calls.append("sign_in")
+            return SimpleNamespace(id=123)
+
+        async def get_dialogs(self):
+            assert telegram.state(key)["session"] == "fictional-session"
+            raise FloodWaitError(request=None, capture=121)
+
+    client = FakeClient()
+    telegram.pending = {"user": 123, "client": client, "step": "password"}
+    body = json.dumps({"action": "password", "user_id": 123, "value": "fictional"}).encode()
+
+    async def receive():
+        return {"type": "http.request", "body": body}
+
+    request = Request({"type": "http", "method": "POST", "path": "/setup",
+                       "headers": [(b"x-cloud-session-key", encode(key).encode())]}, receive)
+    response = await telegram.configuration(request)
+    result = json.loads(response.body)
+    assert response.status_code == 429
+    assert result["step"] == "authenticated" and "3 мин" in result["error"]
+    assert b"fictional-session" not in telegram.encrypted.path.read_bytes()
+    assert (await telegram.configure(key, 123, "status", None))["step"] == "authenticated"
+    with pytest.raises(ValueError):
+        await telegram.configure(key, 123, "password", "fictional")
+    assert calls == ["sign_in"]
+    restarted = SlotTelegram(telegram.encrypted.path, 1)
+    assert (await restarted.configure(key, 123, "status", None))["step"] == "authenticated"
+
+
+@pytest.mark.asyncio
+async def test_flood_wait_inside_telethon_post_login_saves_session(tmp_path):
+    from telethon.errors import FloodWaitError
+
+    telegram = SlotTelegram(tmp_path / "session.aes", 1)
+    key = secrets.token_bytes(32)
+
+    class FakeClient:
+        session = SimpleNamespace(save=lambda: "fictional-session")
+        _authorized = False
+        _mb_entity_cache = SimpleNamespace(self_id=None)
+
+        async def connect(self):
+            pass
+
+        async def disconnect(self):
+            pass
+
+        async def sign_in(self, **data):
+            self._authorized = True
+            self._mb_entity_cache.self_id = 123
+            raise FloodWaitError(request=None, capture=121)
+
+    telegram.pending = {"user": 123, "client": FakeClient(), "step": "password"}
+    with pytest.raises(FloodWaitError):
+        await telegram.configure(key, 123, "password", "fictional")
+    assert telegram.state(key)["session"] == "fictional-session"
+    assert telegram.pending["step"] == "authenticated"
+    with pytest.raises(ValueError):
+        await telegram.configure(key, 123, "password", "fictional")
+
+
+@pytest.mark.asyncio
+async def test_post_login_flood_wait_for_wrong_account_is_not_saved(tmp_path):
+    from telethon.errors import FloodWaitError
+
+    telegram = SlotTelegram(tmp_path / "session.aes", 1)
+    key = secrets.token_bytes(32)
+    calls = []
+
+    class FakeClient:
+        _authorized = True
+        _mb_entity_cache = SimpleNamespace(self_id=456)
+
+        async def connect(self):
+            pass
+
+        async def disconnect(self):
+            pass
+
+        async def sign_in(self, **data):
+            raise FloodWaitError(request=None, capture=121)
+
+        async def log_out(self):
+            calls.append("logout")
+
+    telegram.pending = {"user": 123, "client": FakeClient(), "step": "password"}
+    result = await telegram.configure(key, 123, "password", "fictional")
+    assert result["step"] == "phone" and calls == ["logout"]
+    assert telegram.pending is None and not telegram.encrypted.path.exists()
 
 
 @pytest.mark.asyncio

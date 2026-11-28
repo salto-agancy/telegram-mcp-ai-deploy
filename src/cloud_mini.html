@@ -51,6 +51,7 @@ async function api(action, value) {
     const response = await fetch('/app/api/' + action, {method:'POST', headers:{'Content-Type':'application/json','X-Cloud-Nonce':nonce}, body:JSON.stringify({proof,value})});
     const data = await response.json();
     if (data.error || !response.ok) {
+      if (data.step === 'authenticated') render(data);
       messages.textContent = data.error || 'Запрос не выполнен. Откройте приложение заново.';
       return;
     }
@@ -93,6 +94,10 @@ function render(data) {
     }).className = data.step === 'phone' ? '' : 'primary';
     if (data.step === 'code') button('Закрыть и посмотреть код', () => app.close());
     show('p', 'Номер, код и пароль не записываются на диск и не попадают в логи. Незавершённый вход удаляется через 5 минут.');
+  } else if (data.step === 'authenticated') {
+    heading('Telegram подключён');
+    show('p', 'Вход выполнен. Осталось выбрать чаты для чтения.');
+    button('Выбрать чаты', () => api('edit')).className = 'primary';
   } else if (data.step === 'chats') {
     heading('Выберите чаты');
     const filter = show('input', '', {type:'search', placeholder:'Поиск чатов', ariaLabel:'Поиск чатов'});

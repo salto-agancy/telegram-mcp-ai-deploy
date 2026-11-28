@@ -2,8 +2,11 @@
 
 import asyncio
 import json
+import math
+import os
 import re
 from base64 import b64decode, b64encode
+from contextlib import suppress
 from typing import Annotated
 
 from cryptography.exceptions import InvalidTag
@@ -14,7 +17,7 @@ from mcp.types import ToolAnnotations
 from pydantic import Field
 from starlette.responses import JSONResponse, Response
 from starlette.routing import Route
-from telethon import utils
+from telethon import TelegramClient, utils
 from telethon.errors import (
     FloodWaitError,
     PasswordHashInvalidError,
@@ -23,9 +26,11 @@ from telethon.errors import (
     UnauthorizedError,
 )
 from telethon.extensions import BinaryReader
+from telethon.sessions import StringSession
 
 from src.cloud_secure import SessionFile, decode
 from src.cloud_setup import TelegramChat
+from src.oauth_proxy import _secret
 
 
 class SlotTelegram(TelegramChat):
@@ -35,6 +40,11 @@ class SlotTelegram(TelegramChat):
 
     def state(self, key):
         return json.loads(self.encrypted.read(key))
+
+    def client(self, session=""):
+        return TelegramClient(StringSession(session), int(os.environ["TELEGRAM_API_ID"]),
+                              _secret("TELEGRAM_API_HASH"), device_model="Telegram MCP Cloud",
+                              flood_sleep_threshold=0, request_retries=0, connection_retries=0, timeout=5)
 
     async def choices(self, client):
         dialogs = await client.get_dialogs()
@@ -47,6 +57,13 @@ class SlotTelegram(TelegramChat):
         data = await request.json()
         action, user = data["action"], data["user_id"]
         value = data.get("value")
+
+        def error(message, status):
+            result = {"error": message}
+            if self.pending and self.pending.get("user") == user and self.pending.get("step") == "authenticated":
+                result["step"] = "authenticated"
+            return JSONResponse(result, status_code=status)
+
         try:
             key = decode(request.headers.get("x-cloud-session-key", ""))
             if len(key) != 32:
@@ -57,12 +74,13 @@ class SlotTelegram(TelegramChat):
             return JSONResponse({"error": "Подключите Telegram заново."}, status_code=409)
         except PasswordHashInvalidError:
             return JSONResponse({"error": "Telegram не принял пароль двухэтапной проверки. Проверьте пароль и попробуйте снова."}, status_code=400)
-        except FloodWaitError:
-            return JSONResponse({"error": "Telegram временно ограничил попытки входа. Подождите и попробуйте позже."}, status_code=429)
+        except FloodWaitError as exc:
+            minutes = max(1, math.ceil(exc.seconds / 60))
+            return error(f"Telegram попросил подождать {minutes} мин. Повторите позже.", 429)
         except (OSError, RPCError):
-            return JSONResponse({"error": "Telegram временно недоступен. Попробуйте позже."}, status_code=502)
+            return error("Telegram временно недоступен. Попробуйте позже.", 502)
         except (ValueError, InvalidTag):
-            return JSONResponse({"error": "Проверьте введённые данные и повторите действие."}, status_code=400)
+            return error("Проверьте введённые данные и повторите действие.", 400)
 
     async def configure(self, key, user, action, value):
         state = self.state(key) if self.encrypted.path.exists() else None
@@ -75,7 +93,7 @@ class SlotTelegram(TelegramChat):
                 if pending["step"] == "chats":
                     result["choices"] = [(i, c[0]) for i, c in pending["choices"].items()]
                 return result
-            return {"step": "connected" if state else "phone"}
+            return {"step": ("connected" if state["peers"] else "authenticated") if state else "phone"}
         if action == "delete":
             if state:
                 try:
@@ -86,6 +104,9 @@ class SlotTelegram(TelegramChat):
             self.encrypted.delete()
             self.pending = None
             return {"step": "deleted"}
+        if action == "edit" and not state and pending and pending.get("step") == "authenticated" and pending.get("session"):
+            state = {"user": user, "session": pending["session"], "peers": {}}
+            self.encrypted.write(key, json.dumps(state).encode())
         if action == "edit" and state:
             pending = {"user": user, "step": "chats", "session": state["session"],
                        "choices": await self.run(state, self.choices)}
@@ -109,28 +130,52 @@ class SlotTelegram(TelegramChat):
             return {"step": "phone", "error": "Время входа истекло. Откройте Mini App заново и запросите новый код."}
         if not pending or pending["step"] != action or action not in {"phone", "code", "password"}:
             raise ValueError
-        return await self.sign_in(pending, action, value)
+        return await self.sign_in(pending, action, value, key)
 
-    async def sign_in(self, pending, action, value):
+    async def sign_in(self, pending, action, value, key):
         client = pending["client"]
+
+        def save_session():
+            pending["step"] = "authenticated"
+            session = client.session.save()
+            pending["session"] = session
+            self.encrypted.write(key, json.dumps({"user": pending["user"], "session": session, "peers": {}}).encode())
+            return session
+
         try:
             await client.connect()
             if action == "phone":
                 sent = await client.send_code_request(value)
                 pending.update(phone_hash=sent.phone_code_hash, step="code")
                 return {"step": "code"}
-            if action == "code":
-                await client.sign_in(phone=pending["phone"], code=value, phone_code_hash=pending["phone_hash"])
-            else:
-                await client.sign_in(password=value)
-            if (await client.get_me()).id != pending["user"]:
+            try:
+                if action == "code":
+                    identity = await client.sign_in(phone=pending["phone"], code=value, phone_code_hash=pending["phone_hash"])
+                else:
+                    identity = await client.sign_in(password=value)
+            except (OSError, RPCError, ValueError):
+                # Telethon marks the account authorised before its post-login requests.
+                cached = getattr(getattr(client, "_mb_entity_cache", None), "self_id", None)
+                if getattr(client, "_authorized", False):
+                    pending["step"] = "blocked"
+                    if cached == pending["user"]:
+                        save_session()
+                    elif cached is not None:
+                        self.pending = None
+                        with suppress(OSError, RPCError):
+                            await client.log_out()
+                        return {"step": "phone", "error": "Используйте тот же аккаунт, в котором открыт бот."}
+                raise
+            pending["step"] = "authenticated"
+            if identity.id != pending["user"]:
                 self.pending = None
                 await client.log_out()
                 return {"step": "phone", "error": "Используйте тот же аккаунт, в котором открыт бот."}
+            session = save_session()
             choices = await self.choices(client)
             user = pending["user"]
             pending.clear()
-            pending.update(user=user, session=client.session.save(), step="chats", choices=choices)
+            pending.update(user=user, session=session, step="chats", choices=choices)
             return {"step": "chats", "choices": [(i, c[0]) for i, c in choices.items()]}
         except SessionPasswordNeededError:
             pending["step"] = "password"
