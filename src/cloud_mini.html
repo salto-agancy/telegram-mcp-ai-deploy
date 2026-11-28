@@ -96,26 +96,35 @@ function render(data) {
     show('p', 'Номер, код и пароль не записываются на диск и не попадают в логи. Незавершённый вход удаляется через 5 минут.');
   } else if (data.step === 'authenticated') {
     heading('Telegram подключён');
-    show('p', 'Вход выполнен. Осталось выбрать чаты для чтения.');
-    button('Выбрать чаты', () => api('edit')).className = 'primary';
-  } else if (data.step === 'chats') {
-    heading('Выберите чаты');
+    show('p', 'Вход выполнен. Добавьте чат по ссылке или выберите папку.');
+    button('Настроить доступ', () => api('access')).className = 'primary';
+  } else if (data.step === 'access') {
+    heading('Доступ к чатам');
     if (data.notice) show('p', data.notice);
-    if (data.has_more) show('p', 'Поиск работает по загруженным чатам. Для остальных нажмите «Загрузить ещё».');
-    if (data.selected?.some(id => !data.choices.some(([item]) => item === id)))
-      show('p', 'Ранее разрешённые чаты вне списка остаются разрешёнными. Загрузите их, чтобы изменить выбор.');
-    const filter = show('input', '', {type:'search', placeholder:'Поиск чатов', ariaLabel:'Поиск чатов'});
-    const list = show('div', '');
-    const inputs = data.choices.map(([id,title]) => {
-      const row = show('label', '', {}, list);
-      const box = show('input', '', {type:'checkbox', value:id, checked:data.selected?.includes(id) ?? false}, row);
-      row.append(title);
-      return [row, box, title.toLocaleLowerCase()];
-    });
-    filter.oninput = () => { for (const [row,,title] of inputs) row.hidden = !title.includes(filter.value.toLocaleLowerCase()); };
-    if (data.has_more) button('Загрузить ещё', () => api('more', inputs.filter(([,box])=>box.checked).map(([,box])=>box.value)));
+    show('p', 'Добавьте ссылку или выберите папку Telegram. ИИ сможет читать разрешённые чаты.');
     show('p','Сообщения проходят через сервер владельца и выбранный вами ИИ-сервис. Переписки не сохраняются. Подключение на ваш риск. Отключить можно в любой момент');
-    button('Разрешить чтение выбранных чатов', () => api('chats', inputs.filter(([,box])=>box.checked).map(([,box])=>box.value)));
+    show('p', 'Администратор сервера технически может получить доступ к данным.');
+    show('p', 'Для закрытого чата вставьте ссылку на сообщение t.me/c/…');
+    const link = show('input', '', {type:'text', placeholder:'Ссылка t.me/… или @имя', ariaLabel:'Ссылка на чат'});
+    button('Добавить чат', () => api('link_add', link.value.trim())).className = 'primary';
+    for (const chat of data.chats ?? []) {
+      const row = show('p', chat.name + ' ');
+      show('button', 'Убрать', {onclick:()=>api('peer_remove', chat.id)}, row);
+    }
+    show('p', 'Папки Telegram');
+    show('p', 'Новые чаты папки автоматически доступны ИИ. После удаления из папки чат останется доступен, только если добавлен отдельно.');
+    for (const folder of data.folders ?? []) {
+      const row = show('p', folder.name + ' ');
+      show('button', folder.enabled ? 'Отключить' : 'Подключить',
+        {onclick:()=>api(folder.enabled ? 'folder_remove' : 'folder_add', folder.id)}, row);
+    }
+    button('Обновить список', () => api('folders'));
+    button('Готово', () => api('status'));
+  } else if (data.step === 'link_search') {
+    heading('Поиск чата');
+    show('p', data.notice || 'Ищем чат в вашем Telegram.');
+    button('Продолжить поиск', () => api('link_more')).className = 'primary';
+    button('Назад', () => api('access'));
   } else if (data.step === 'connected' || data.step === 'login_closed') {
     const linked = data.step === 'connected';
     if (data.oauth) {
@@ -142,7 +151,7 @@ function render(data) {
       try { await navigator.clipboard.writeText(data.mcp_url); messages.textContent = 'URL скопирован.'; }
       catch { messages.textContent = 'Выделите адрес и скопируйте вручную.'; }
     });
-    if (linked) button('Изменить чаты', () => api('edit'));
+    if (linked) button('Настроить доступ', () => api('access'));
     for (const connection of data.connections ?? []) {
       const row = show('p', connection.name + ' ');
       show('button','Отключить',{onclick:()=>api('detach',connection.id)},row);

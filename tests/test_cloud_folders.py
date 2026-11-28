@@ -1,0 +1,315 @@
+import json
+import secrets
+import shutil
+import subprocess
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+from fastmcp.exceptions import ToolError
+from telethon import utils
+from telethon.errors import FloodWaitError
+from telethon.tl.functions.account import GetNotifySettingsRequest
+from telethon.tl.types import (
+    DialogFilter,
+    InputPeerChannel,
+    PeerNotifySettings,
+    TextWithEntities,
+)
+
+from src.cloud_folder_acl import folder_fingerprint, folder_matches, selected_folders
+from src.cloud_slot_backend import SlotTelegram
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="Node is required to exercise the Mini App")
+def test_access_screen_submits_link_and_folder_without_listing_all_chats():
+    script = r"""
+const fs=require('fs'),vm=require('vm'),html=fs.readFileSync(0,'utf8'),nodes=[],calls=[];
+function el(tag){return {tag,dataset:{},children:[],append(...x){this.children.push(...x)},
+  replaceChildren(){this.children=[]},textContent:'',value:''}}
+const panel=el('main'),title=el('h1'),messages=el('p');
+const document={querySelector(s){return {'#panel':panel,'#title':title,'#messages':messages}[s]},
+  createElement(tag){const n=el(tag);nodes.push(n);return n}};
+const app={initData:'hash=fixture',ready(){},isVersionAtLeast(){return false},
+  CloudStorage:{getItem(k,cb){cb(null,'a'.repeat(64))}}};
+const context={window:{Telegram:{WebApp:app}},document,URLSearchParams,
+  sessionStorage:{getItem(){return null},setItem(){}},setTimeout,
+  fetch:async (url,opts)=>{calls.push([url,opts]);return {ok:true,json:async()=>
+    url.endsWith('/session')?{nonce:'fixture'}:{step:'authenticated'}}}};
+vm.runInNewContext(html.split('<script>')[1].split('</script>')[0],context);
+setTimeout(async()=>{
+  context.render({step:'access',chats:[],folders:[{id:'2',name:'Тест',enabled:false}]});
+  const input=nodes.find(n=>n.tag==='input');input.value='https://t.me/c/123/4';
+  const add=nodes.find(n=>n.tag==='button'&&n.textContent==='Добавить чат');
+  if(!add||!nodes.some(n=>n.textContent==='Подключить'))process.exit(1);
+  await add.onclick();
+  const call=calls.find(([url])=>url.endsWith('/link_add'));
+  if(!call||JSON.parse(call[1].body).value!==input.value)process.exit(2);
+},30);
+"""
+    html = (Path(__file__).parents[1] / "src/cloud_mini.html").read_text()
+    subprocess.run(["node", "-e", script], input=html, text=True, check=True, timeout=10)
+
+
+def folder(**kwargs):
+    return DialogFilter(id=2, title=TextWithEntities("Тест", []), pinned_peers=[],
+                        include_peers=[], exclude_peers=[], **kwargs)
+
+
+def dialog(peer, *, archived=False, unread=0, mentions=0, muted=None):
+    raw = SimpleNamespace(unread_mentions_count=mentions, unread_count=unread, unread_mark=False,
+                          folder_id=1 if archived else 0, notify_settings=PeerNotifySettings(mute_until=muted))
+    return SimpleNamespace(id=utils.get_peer_id(peer), input_entity=peer, dialog=raw,
+                           is_user=False, is_group=True, is_channel=True,
+                           entity=SimpleNamespace(), name="Тестовый чат")
+
+
+@pytest.mark.asyncio
+async def test_folder_membership_exclusions_mentions_and_explicit_peers():
+    peer = InputPeerChannel(12345, 99)
+    item = dialog(peer, archived=True)
+    f = folder(groups=True, exclude_archived=True)
+    assert not await folder_matches(None, f, item, {}, 1)
+    f.include_peers = [peer]
+    assert await folder_matches(None, f, item, {}, 1)
+    f.include_peers = []
+    f.exclude_peers = [peer]
+    item.dialog.folder_id = None
+    assert not await folder_matches(None, f, item, {}, 1)
+    f.exclude_peers = []
+    f.exclude_read = True
+    assert not await folder_matches(None, f, item, {}, 1)
+    item.dialog.unread_mentions_count = 1
+    assert await folder_matches(None, f, item, {}, 1)
+
+
+@pytest.mark.asyncio
+async def test_folder_inherits_global_mute_and_fails_closed_when_filter_removed():
+    f = folder(groups=True, exclude_muted=True)
+    item = dialog(InputPeerChannel(12345, 99))
+
+    async def client(request):
+        if isinstance(request, GetNotifySettingsRequest):
+            return PeerNotifySettings(mute_until=datetime.now(UTC) + timedelta(hours=1))
+        return SimpleNamespace(filters=[f])
+
+    assert not await folder_matches(client, f, item, {}, 1)
+    saved = {"2": folder_fingerprint(f)}
+    assert await selected_folders(client, saved) == [f]
+    f.title = TextWithEntities("Другая", [])
+    assert await selected_folders(client, saved) == []
+
+
+@pytest.mark.asyncio
+async def test_dynamic_folder_rechecks_acl_and_never_reads_removed_chat(tmp_path, monkeypatch):
+    f = folder(groups=True, exclude_archived=True)
+    peer = InputPeerChannel(12345, 99)
+    item = dialog(peer)
+    telegram = SlotTelegram(tmp_path / "session.aes", 1)
+    key = secrets.token_bytes(32)
+    telegram.encrypted.write(key, json.dumps({"user": 1, "session": "fixture", "peers": {},
+                                             "folders": {"2": folder_fingerprint(f)}}).encode())
+    calls = []
+
+    class Client:
+        async def __call__(self, request):
+            return SimpleNamespace(filters=[f])
+
+        async def iter_dialogs(self):
+            yield item
+
+        async def get_messages(self, selected, **kwargs):
+            assert selected == peer
+            calls.append("read")
+            return []
+
+    async def run(state, operation):
+        return await operation(Client())
+
+    monkeypatch.setattr(telegram, "run", run)
+    assert (await telegram.messages(key, item.id, "", 5, None))["messages"] == []
+    item.dialog.folder_id = 1
+    with pytest.raises(ToolError):
+        await telegram.messages(key, item.id, "", 5, None)
+    assert calls == ["read"]
+
+
+@pytest.mark.asyncio
+async def test_folder_additions_and_removals_apply_to_each_call(tmp_path, monkeypatch):
+    first, second = InputPeerChannel(12345, 11), InputPeerChannel(54321, 22)
+    f = folder()
+    f.include_peers = [first]
+    telegram = SlotTelegram(tmp_path / "session.aes", 1)
+    key = secrets.token_bytes(32)
+    telegram.encrypted.write(key, json.dumps({"user": 1, "session": "fixture", "peers": {},
+                                             "folders": {"2": folder_fingerprint(f)}}).encode())
+    calls = []
+
+    class Client:
+        async def __call__(self, request):
+            return SimpleNamespace(filters=[f])
+
+        async def iter_dialogs(self):
+            raise AssertionError("explicit folder peers must not scan dialogs")
+            yield
+
+        async def get_messages(self, peer, **kwargs):
+            calls.append(peer)
+            return []
+
+    async def run(state, operation):
+        return await operation(Client())
+
+    monkeypatch.setattr(telegram, "run", run)
+    await telegram.messages(key, utils.get_peer_id(first), "", 5, None)
+    f.include_peers = [second]
+    with pytest.raises(ToolError):
+        await telegram.messages(key, utils.get_peer_id(first), "", 5, None)
+    await telegram.messages(key, utils.get_peer_id(second), "", 5, None)
+    assert calls == [first, second]
+
+
+@pytest.mark.asyncio
+async def test_two_users_folders_do_not_cross_authorize_chat_ids(tmp_path, monkeypatch):
+    first, second = InputPeerChannel(12345, 11), InputPeerChannel(54321, 22)
+    for user, own, foreign in ((1, first, second), (2, second, first)):
+        f = folder()
+        f.include_peers = [own]
+        telegram = SlotTelegram(tmp_path / f"{user}.aes", user)
+        key = secrets.token_bytes(32)
+        telegram.encrypted.write(key, json.dumps({"user": user, "session": "fixture", "peers": {},
+                                                 "folders": {"2": folder_fingerprint(f)}}).encode())
+        calls = []
+
+        class Client:
+            async def __call__(self, request, selected=f):
+                return SimpleNamespace(filters=[selected])
+
+            async def get_messages(self, peer, target_calls=calls, **kwargs):
+                target_calls.append(peer)
+                return []
+
+        async def run(state, operation):
+            return await operation(Client())
+
+        monkeypatch.setattr(telegram, "run", run)
+        with pytest.raises(ToolError):
+            await telegram.messages(key, utils.get_peer_id(foreign), "", 5, None)
+        await telegram.messages(key, utils.get_peer_id(own), "", 5, None)
+        assert calls == [own]
+
+
+def test_link_parser_rejects_invites_and_unrelated_domains():
+    assert SlotTelegram.input_link("https://t.me/c/12345/678") == ("private", 12345)
+    assert SlotTelegram.input_link("@public_name") == ("public", "public_name")
+    assert SlotTelegram.input_link("https://t.me/public_name/123?single") == ("public", "public_name")
+    for link in ("https://evil.example/c/123/4", "https://t.me/+secret", "https://t.me/c/abc/1"):
+        with pytest.raises(ValueError):
+            SlotTelegram.input_link(link)
+
+
+@pytest.mark.asyncio
+async def test_add_folder_and_public_chat_keeps_session_encrypted(tmp_path, monkeypatch):
+    f = folder(groups=True)
+    public = InputPeerChannel(54321, 123)
+    telegram = SlotTelegram(tmp_path / "session.aes", 1)
+    key = secrets.token_bytes(32)
+    telegram.encrypted.write(key, json.dumps({"user": 1, "session": "fixture-session", "peers": {}}).encode())
+
+    class Client:
+        async def __call__(self, request):
+            return SimpleNamespace(filters=[f])
+
+        async def get_entity(self, value):
+            return public
+
+    async def run(state, operation):
+        return await operation(Client())
+
+    monkeypatch.setattr(telegram, "run", run)
+    page = await telegram.configure(key, 1, "access", None)
+    assert page["folders"][0]["name"] == "Тест" and not page["folders"][0]["enabled"]
+    page = await telegram.configure(key, 1, "folder_add", "2")
+    assert page["folders"][0]["enabled"]
+    await telegram.configure(key, 1, "link_add", "https://t.me/public_name/123")
+    state = telegram.state(key)
+    assert state["session"] == "fixture-session"
+    assert state["folders"] == {"2": folder_fingerprint(f)}
+    assert str(utils.get_peer_id(public)) in state["peers"]
+    assert b"fixture-session" not in telegram.encrypted.path.read_bytes()
+    assert "Тест".encode() not in telegram.encrypted.path.read_bytes()
+    await telegram.configure(key, 1, "folder_remove", "2")
+    await telegram.configure(key, 1, "peer_remove", str(utils.get_peer_id(public)))
+    assert not telegram.state(key)["peers"] and not telegram.state(key)["folders"]
+
+
+@pytest.mark.asyncio
+async def test_private_message_link_uses_folder_peer_without_listing_dialogs(tmp_path, monkeypatch):
+    peer = InputPeerChannel(12345, 99)
+    f = folder()
+    f.include_peers = [peer]
+    telegram = SlotTelegram(tmp_path / "session.aes", 1)
+    key = secrets.token_bytes(32)
+    telegram.encrypted.write(key, json.dumps({"user": 1, "session": "fixture", "peers": {}}).encode())
+
+    class Client:
+        async def __call__(self, request):
+            return SimpleNamespace(filters=[f])
+
+        async def get_entity(self, value):
+            assert value == peer
+            return peer
+
+        async def get_dialogs(self, **kwargs):
+            raise AssertionError("private link in folder must not list dialogs")
+
+    async def run(state, operation):
+        return await operation(Client())
+
+    monkeypatch.setattr(telegram, "run", run)
+    result = await telegram.configure(key, 1, "link_add", "https://t.me/c/12345/8")
+    assert result["step"] == "access"
+    assert str(utils.get_peer_id(peer)) in telegram.state(key)["peers"]
+
+
+@pytest.mark.asyncio
+async def test_private_link_search_resumes_after_flood_wait(tmp_path, monkeypatch):
+    telegram = SlotTelegram(tmp_path / "session.aes", 1)
+    key = secrets.token_bytes(32)
+    telegram.encrypted.write(key, json.dumps({"user": 1, "session": "fixture", "peers": {}}).encode())
+    target = InputPeerChannel(12345, 99)
+    calls = []
+
+    class Client:
+        async def __call__(self, request):
+            return SimpleNamespace(filters=[])
+
+        async def get_entity(self, value):
+            return value
+
+        async def get_dialogs(self, limit, **kwargs):
+            start = kwargs.get("offset_id", 0)
+            calls.append(start)
+            if start == 50 and calls.count(50) == 1:
+                raise FloodWaitError(request=None, capture=60)
+            peers = [InputPeerChannel(i, 7) for i in range(1, 51)] if start == 0 else [target]
+            return [SimpleNamespace(id=utils.get_peer_id(peer), input_entity=peer,
+                                    message=SimpleNamespace(id=i), date=None)
+                    for i, peer in enumerate(peers, start + 1)]
+
+    async def run(state, operation):
+        return await operation(Client())
+
+    monkeypatch.setattr(telegram, "run", run)
+    first = await telegram.configure(key, 1, "link_add", "https://t.me/c/12345/8")
+    assert first["step"] == "link_search" and calls == [0]
+    limited = await telegram.configure(key, 1, "link_more", None)
+    assert "60 сек" in limited["notice"] and calls == [0, 50]
+    await telegram.configure(key, 1, "link_more", None)
+    assert calls == [0, 50]
+    telegram.pending["retry_at"] = 0
+    telegram.access_retry_at = 0
+    result = await telegram.configure(key, 1, "link_more", None)
+    assert result["step"] == "access" and calls == [0, 50, 50]
+    assert str(utils.get_peer_id(target)) in telegram.state(key)["peers"]

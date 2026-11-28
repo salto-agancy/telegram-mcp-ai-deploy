@@ -95,6 +95,18 @@ def test_more_chat_choices_passes_through_mini_app(community):
         assert response.status_code == 200 and response.json()["step"] == "chats"
 
 
+def test_access_actions_require_signed_mini_app(community):
+    create_app, mini_call, _ = community
+    with TestClient(create_app(slot_step="access"), base_url=ISSUER) as http:
+        for action, value in (("access", None), ("link_add", "@fixture"), ("link_more", None),
+                              ("folder_add", "2"), ("folder_remove", "2"), ("peer_remove", "123")):
+            denied = http.post(f"/app/api/{action}", headers={"origin": ISSUER, "x-cloud-nonce": "invalid"},
+                               json={"proof": "0" * 64, "value": value})
+            assert denied.status_code == 403
+            response = mini_call(http, action, value)
+            assert response.status_code == 200 and response.json()["step"] == "access"
+
+
 def test_human_origin_can_authorize_but_cannot_register(community, monkeypatch):
     create_app, _, _ = community
     monkeypatch.setenv("CLOUD_TRUSTED_PROXY_IP", "192.0.2.1")
