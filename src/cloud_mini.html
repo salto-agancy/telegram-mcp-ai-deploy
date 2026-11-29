@@ -29,10 +29,12 @@ const app = window.Telegram?.WebApp;
 const panel = document.querySelector('#panel');
 const messages = document.querySelector('#messages');
 let proof, nonce, waitTimer, menu, step;
-const backActions = {browse:'access', browse_saved:'access', link_search:'access', access:'status', check:'status'};
+const menuSteps = ['access','browse','browse_saved','mode_saved','deliveries','connected','authenticated'];
+const backActions = {browse:'access', browse_saved:'access', mode_saved:'access', link_search:'access',
+  access:'status', check:'status', deliveries:'status'};
 function back() {
   const action = backActions[step];
-  if (action && !panel.inert && (!step.startsWith('browse') || menu.canLeave())) return api(action);
+  if (action && !panel.inert && (!['browse','browse_saved','mode_saved'].includes(step) || menu.canLeave())) return api(action);
 }
 function show(tag, text, attrs={}, parent=panel) {
   const el = document.createElement(tag);
@@ -62,8 +64,9 @@ function countdown(seconds) {
   tick(); waitTimer=setInterval(tick,1000);
 }
 function example() {
-  const text='Помоги мне применить Telegram MCP в работе. Сначала спроси, чем я занимаюсь, какие задачи повторяются и какие чаты для них важны. Затем предложи 2–3 ежедневных сценария анализа доступных чатов, например сводку, поиск важных тем или сбор ссылок. Для каждого дай готовый запрос для Perplexity. В результатах указывай даты и ссылки на источники, где они доступны.';
+  const text='Помоги мне применить Telegram MCP в работе. Сначала спроси, чем я занимаюсь, какие задачи повторяются и какие чаты для них важны. Затем предложи 2–3 ежедневных сценария анализа доступных чатов, например сводку, поиск важных тем или сбор ссылок. Для каждого дай готовый запрос, который можно отправить в этот чат. В результатах указывай даты и ссылки на источники, где они доступны.';
   const box=show('div','',{className:'example'});
+  show('strong','Пример запроса',{},box);
   const content=show('p',text,{},box);
   show('button','Скопировать',{onclick:()=>copy(text,content)},box);
 }
@@ -86,7 +89,7 @@ async function api(action, value) {
     if (response.status === 429 && delay > 0) return countdown(delay);
     const data = await response.json();
     if (data.error || !response.ok) {
-      if (data.step === 'authenticated') render(data);
+      if (data.step === 'authenticated') { menu ??= await import('/app/api/menu.js'); render(data); }
       messages.textContent = data.error || 'Запрос не выполнен. Откройте приложение заново.';
       if (data.retry_after) countdown(data.retry_after);
       return;
@@ -94,7 +97,7 @@ async function api(action, value) {
     if (!data.retry_after) clearInterval(waitTimer);
     messages.textContent = '';
     if (typeof data.decision_recorded === 'boolean') return receipt(data.decision_recorded, data.step === 'connected');
-    if (['access', 'browse', 'browse_saved'].includes(data.step)) menu ??= await import('/app/api/menu.js');
+    if (menuSteps.includes(data.step)) menu ??= await import('/app/api/menu.js');
     render(data);
     if (data.retry_after) countdown(data.retry_after);
   } catch {
@@ -109,8 +112,8 @@ function render(data) {
   if (backActions[step]) app?.BackButton?.show();
   else app?.BackButton?.hide();
   panel.replaceChildren();
-  if (['access', 'browse', 'browse_saved'].includes(step)) {
-    menu.renderMenu(data, {show, button, api, back, heading, messages});
+  if (menuSteps.slice(0,5).includes(step)) {
+    menu.renderMenu(data, {show, button, api, back, heading, messages, copy});
   } else if (data.step === 'phone' || data.step === 'code' || data.step === 'password') {
     const copy = {
       phone: ['Подключить Telegram', 'Укажите номер Telegram.', 'Номер Telegram в формате +…'],
@@ -138,11 +141,6 @@ function render(data) {
     }).className = data.step === 'phone' ? '' : 'primary';
     if (data.step === 'code') button('Закрыть и посмотреть код', () => app.close());
     show('p', 'Номер, код и пароль не записываются на диск и в логи. Вход: 5 минут.');
-  } else if (data.step === 'authenticated') {
-    heading('Telegram подключён');
-    show('p', 'Добавьте чат или папку.');
-    button('Настроить доступ', () => api('access')).className = 'primary';
-    button('Проверить подключение', () => api('check'));
   } else if (data.step === 'link_search') {
     heading('Поиск чата');
     show('p', data.retry_after ? 'Поиск приостановлен.' : data.notice || 'Ищем чат в вашем Telegram.');
@@ -154,7 +152,7 @@ function render(data) {
     show('p', data.chat === 'ok' ? '✓ Чат доступен' : 'Добавьте чат или папку.');
     show('p', data.ai_connected ? '✓ Доступ ИИ разрешён' : 'Подключите ИИ.');
     button('Назад', back);
-  } else if (data.step === 'connected' || data.step === 'login_closed') {
+  } else if (['connected','authenticated','login_closed'].includes(step)) {
     const linked = data.step === 'connected';
     if (data.oauth) {
       heading(linked ? 'Разрешить чтение?' : 'Подключить MCP?');
@@ -173,24 +171,14 @@ function render(data) {
       closed();
       return;
     }
-    heading(linked ? 'Telegram подключён' : 'Доступ к пилоту открыт');
-    if (!linked) show('p', 'Чаты пока недоступны.');
-    const address=show('code', data.mcp_url);
-    button('Скопировать', () => copy(data.mcp_url,address));
-    if (linked) { button('Настроить доступ', () => api('access')); button('Проверить подключение', () => api('check')); example(); }
-    for (const connection of data.connections ?? []) {
-      const row = show('p', connection.name + ' ');
-      show('button','Отключить',{onclick:()=>api('detach',connection.id)},row);
+    if (step === 'login_closed') {
+      heading('Доступ к пилоту открыт');
+      const address=show('code', data.mcp_url);
+      button('Скопировать адрес MCP', () => copy(data.mcp_url,address));
+      closed();
+    } else {
+      menu.renderHome(data, {show, button, api, heading, copy, example, closed});
     }
-    if (linked) {
-      const advanced = show('details', '');
-      show('summary', 'Для своих приложений', {}, advanced);
-      show('p', 'API-ключ нужен приложению, которое подключается вручную. В Perplexity достаточно входа через Telegram.', {}, advanced);
-      show('button', 'Создать API-ключ', {onclick:()=>api('api_key')}, advanced);
-    }
-    if (data.key_sent) show('p', 'Ключ отправлен в личный чат с ботом.');
-    closed();
-    button('Удалить всё', () => { if (confirm('Отключить Telegram и освободить место?')) api('delete'); });
   } else if (data.step === 'deleted') {
     storage('removeItem', 'cloud-unlock-v1').then(() => { proof=undefined; }).catch(() => {});
     show('p', 'Сессия удалена. Для подключения нужно новое приглашение.');

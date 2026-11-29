@@ -57,6 +57,14 @@ def digest(value):
     return hashlib.sha256(value.encode()).hexdigest()
 
 
+def connection_name(domain):
+    for root, brand in (("perplexity.ai", "Perplexity"), ("claude.ai", "Claude"),
+                        ("claude.com", "Claude"), ("chatgpt.com", "ChatGPT")):
+        if domain == root or domain.endswith("." + root):
+            return brand
+    return domain
+
+
 class OAuthError(Exception):
     def __init__(self, error="invalid_request", status=400):
         self.error, self.status = error, status
@@ -123,6 +131,7 @@ def build_cloud_app(issuer, callbacks, routes, db_path, *, mini=None, bot_userna
         db.executescript(SCHEMA)
         if mini:
             for table, name, sql_type in (("grants", "sequence", "INTEGER DEFAULT 0"),
+                                          ("grants", "write_ref", "TEXT"),
                                           ("tokens", "sequence", "INTEGER DEFAULT 0"), ("tokens", "wrapped", "BLOB")):
                 if name not in {row["name"] for row in db.execute(f"PRAGMA table_info({table})")}:
                     db.execute(f"ALTER TABLE {table} ADD COLUMN {name} {sql_type}")
@@ -447,11 +456,16 @@ def build_cloud_app(issuer, callbacks, routes, db_path, *, mini=None, bot_userna
 
     async def revoke(request):
         data = await form(request)
-        with database(write=True) as db:
+        with database() as db:
             client = client_auth(db, data)
-            db.execute("""UPDATE grants SET revoked=1 WHERE client=?
-                          AND id=(SELECT grant_id FROM tokens WHERE digest=?)""",
-                       (client, digest(data.get("token", ""))))
+            token = digest(data.get("token", ""))
+            slot = db.execute("""SELECT user_id FROM grants WHERE client=?
+                                 AND id=(SELECT grant_id FROM tokens WHERE digest=?)""", (client, token)).fetchone()
+        if slot and slot["user_id"] in locks:
+            async with locks[slot["user_id"]]:
+                with database(write=True) as db:
+                    db.execute("""UPDATE grants SET revoked=1 WHERE client=?
+                                  AND id=(SELECT grant_id FROM tokens WHERE digest=?)""", (client, token))
         return Response(status_code=200, headers=NO_STORE)
 
     async def mcp(request):
@@ -483,6 +497,8 @@ def build_cloud_app(issuer, callbacks, routes, db_path, *, mini=None, bot_userna
             headers["Authorization"] = "Bearer " + route["bearer"]
             if mini:
                 headers["X-Cloud-Session-Key"] = encode(key)
+                if grant["write_ref"] and kind != "api_key":
+                    headers["X-Cloud-Write-Grant"] = grant["write_ref"]
             async with httpx.AsyncClient(trust_env=False, timeout=15) as session:
                 try:
                     response = await session.post(route["url"], headers=headers, content=body)
@@ -522,8 +538,31 @@ def build_cloud_app(issuer, callbacks, routes, db_path, *, mini=None, bot_userna
                     row = db.execute("INSERT INTO grants(client,user_id,resource) VALUES (?,?,?)", ("api_key", slot_id, resource))
                     issue(db, row.lastrowid, "api_key", value, 2**62, key)
                     result["key_sent"] = True
-                result["connections"] = [{"id": row["id"], "name": urlsplit(row["redirect"]).netloc if row["redirect"] else "API-ключ"}
-                                         for row in db.execute("SELECT id,redirect FROM grants WHERE user_id=? AND revoked=0", (slot_id,))]
+                if action == "write_access":
+                    if not isinstance(value, dict) or type(value.get("id")) is not int or type(value.get("enabled")) is not bool:
+                        raise ValueError
+                    ref = secrets.token_urlsafe(24) if value["enabled"] else None
+                    if not db.execute("""UPDATE grants SET write_ref=? WHERE id=? AND user_id=? AND revoked=0
+                                          AND redirect IS NOT NULL AND EXISTS
+                                          (SELECT 1 FROM tokens WHERE grant_id=grants.id
+                                           AND expires>? AND kind IN ('access_token','refresh_token'))""",
+                                      (ref, value["id"], slot_id, time.time())).rowcount:
+                        raise ValueError
+                connections = []
+                writers = {}
+                for row in db.execute("""SELECT id, redirect, write_ref FROM grants WHERE user_id=? AND revoked=0
+                                         AND EXISTS (SELECT 1 FROM tokens WHERE grant_id=grants.id
+                                         AND expires>? AND kind IN ('access_token','refresh_token','api_key'))""",
+                                      (slot_id, time.time())):
+                    domain = urlsplit(row["redirect"]).hostname if row["redirect"] else None
+                    name = connection_name(domain) if domain else "Ключ для скрипта"
+                    connections.append({"id": row["id"], "name": name, "domain": domain,
+                                        "write": bool(row["write_ref"])})
+                    if domain and row["write_ref"]:
+                        writers[row["write_ref"]] = name
+                result["connections"] = connections
+                if action == "writers":
+                    return writers
             return result
 
         mini.manage = manage

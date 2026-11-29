@@ -27,6 +27,14 @@ def peer_map(peers, own_id):
     return {str(own_id if isinstance(peer, InputPeerSelf) else utils.get_peer_id(peer)): peer for peer in peers}
 
 
+def folder_peers(folder, own_id):
+    return peer_map(getattr(folder, "pinned_peers", []) + getattr(folder, "include_peers", []), own_id)
+
+
+def dynamic_folder(folder):
+    return any(getattr(folder, flag, False) for flag in ("contacts", "non_contacts", "groups", "broadcasts", "bots"))
+
+
 async def selected_folders(client, saved):
     if not saved:
         return []

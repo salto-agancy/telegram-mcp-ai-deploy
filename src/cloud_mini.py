@@ -134,16 +134,28 @@ class MiniApp:
         return JSONResponse({**result, "mcp_url": self.issuer + "/mcp"}, headers=NO_STORE)
 
     async def action(self, slot, key, user, start_param, action, value):
-        management = {"api_key", "detach", "decision"}
+        management = {"api_key", "detach", "decision", "write_access"}
+        deliveries = {"deliveries", "approve_delivery", "reject_delivery"}
+        if action in deliveries and self.manage:
+            ident = value if isinstance(value, str) and re.fullmatch(r"[a-zA-Z0-9_-]{16,80}", value) else None
+            if action != "deliveries" and not ident:
+                raise ValueError
+            writers = self.manage(slot, user, key, "writers", None)
+            reply = await self.call(slot, key, "/setup", {"action": action, "user_id": user,
+                                                          "value": {"id": ident, "writers": list(writers)}})
+            result = reply.json()
+            for row in result.get("items", []):
+                row["app"] = writers[row.pop("ref")]
+            return result
         if action not in {"status", "phone", "code", "password", "chats", "edit", "more", "delete", "check",
                           "access", "folders", "folder_add", "folder_remove", "peer_remove", "link_add", "link_more",
-                          "browse", "browse_more", "browse_set"} | management:
+                          "browse", "browse_more", "browse_set", "chat_mode"} | management:
             raise ValueError
         reply = await self.call(slot, key, "/setup", {"action": "status" if action in management else action, "user_id": user, "value": value})
         result = reply.json()
         if action == "check" and result.get("step") == "check" and self.manage:
             connections = self.manage(slot, user, key, "status", None).get("connections", [])
-            result["ai_connected"] = any(c.get("name") != "API-ключ" for c in connections)
+            result["ai_connected"] = any(bool(c.get("domain", c.get("name") != "API-ключ")) for c in connections)
         if action == "delete" and result.get("step") == "deleted":
             if self.manage:
                 self.manage(slot, user, key, action, value)
@@ -154,7 +166,7 @@ class MiniApp:
             self.notified.discard(user)
         if result.get("step") != "connected" and action == "api_key":
             raise ValueError
-        if result.get("step") in {"connected", "phone", "code", "password", "chats"} and self.manage:
+        if result.get("step") in {"connected", "authenticated", "phone", "code", "password", "chats"} and self.manage:
             if action == "api_key":
                 value = "tgcloud_" + secrets.token_urlsafe(32)
                 async with httpx.AsyncClient(timeout=5, trust_env=False) as client:

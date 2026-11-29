@@ -451,6 +451,22 @@ get_media_content(chat_id: str, message_ids: number[]) -> ContentBlock[]
 Use at most six image messages per call. Voice and round-video transcription should be read
 from `get_messages` first.
 
+### Cloud pilot tools
+
+- `get_messages(include_attachments=true)` identifies attachments. `include_source=true`
+  includes hyperlinks from Telegram entities and rich posts. URLs are returned as
+  data and never fetched by the cloud backend.
+- `get_attachment(chat_id, message_id)` opens one Telegram voice transcript, image,
+  PDF, or DOCX from an allowed chat. Non-voice files must be at most 2 MiB. Telegram
+  sets transcription availability and limits. PDF extraction previews up to 15 pages
+  and 16,000 characters; an image-only PDF is returned as a native file resource.
+- `prepare_message(chat_id, text, request_id, schedule_at?)` requires separate
+  action permission for the OAuth connection and a delivery mode on the recipient
+  chat. Depending on that mode, it prepares a volatile draft, creates a Mini App
+  confirmation, or delivers immediately. Scheduled requests take an ISO 8601
+  timestamp with timezone and require confirmation. Use a unique request ID for each
+  intended delivery and retain it on retries.
+
 ### get_yandex_disk_content
 
 Open an identified public Yandex.Disk URL and return images inline, optionally starting at a

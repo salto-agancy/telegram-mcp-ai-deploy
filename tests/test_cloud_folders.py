@@ -51,26 +51,23 @@ const context={window:{Telegram:{WebApp:app}},document,URLSearchParams,
     })[path]??{step:'authenticated'}};
   }};
 vm.runInNewContext(menuScript.replaceAll('export function', 'function')+'\n'+
-  html.split('<script>')[1].split('</script>')[0]+'\nmenu={renderMenu,canLeave};',context);
+  html.split('<script>')[1].split('</script>')[0]+'\nmenu={renderMenu,canLeave,renderHome};',context);
 setTimeout(async()=>{
   context.render({step:'access',chats:[],folders:[{id:'2',name:'Тест',enabled:false}]});
   const input=nodes.find(n=>n.tag==='input');input.value='https://t.me/c/123/4';
   const add=nodes.find(n=>n.tag==='button'&&n.textContent==='Добавить чат');
-  if(!add||!nodes.some(n=>n.textContent==='Подключить всю папку'))process.exit(1);
+  const folderButton=()=>nodes.findLast(n=>n.tag==='button'&&n.children[0]?.children[0]?.textContent==='Тест');
+  if(!add||!folderButton())process.exit(1);
   await add.onclick();
   const call=calls.find(([url])=>url.endsWith('/link_add'));
   if(!call||JSON.parse(call[1].body).value!==input.value)process.exit(2);
   context.render({step:'access',chats:[{id:'3',name:'Чат'}],folders:[{id:'2',name:'Тест',enabled:true}]});
-  const enabled=nodes.find(n=>n.tag==='button'&&n.className==='folder-on');
-  if(!enabled||enabled.ariaPressed!=='true'||!enabled.textContent.includes('✓ Подключено')||
-     !nodes.some(n=>n.className==='connected-label'))process.exit(3);
-  await enabled.onclick();
-  if(!calls.some(([url])=>url.endsWith('/folder_remove')))process.exit(4);
-  await nodes.find(n=>n.textContent==='Тест \u203a').onclick();
+  if(folderButton().children[0].children[1].textContent!=='Автодоступ включён')process.exit(3);
+  await folderButton().onclick();
   const first=nodes.find(n=>n.type==='checkbox');first.checked=false;first.onchange();
   await nodes.find(n=>n.textContent==='Загрузить ещё').onclick();
-  const current=panel.children.filter(n=>n.tag==='label').map(n=>n.children[0]);
-  if(current.length!==2||current[0].checked)process.exit(9);
+  const current=panel.children.findLast(n=>n.tag==='section').children.filter(n=>n.className==='chat-row');
+  if(current.length!==2||current[0].children[0].children[0].checked)process.exit(9);
   await panel.children.find(n=>n.textContent==='Сохранить доступ').onclick();
   if(JSON.parse(calls.at(-1)[1].body).value.changes['1']!==false)process.exit(10);
   await nativeBack();
@@ -149,7 +146,7 @@ async def test_browse_pages_save_selection_and_deny_across_folders(tmp_path, mon
     with pytest.raises(ValueError):
         await telegram.configure(key, 1, "browse_set", {**page, "changes": {str(dialogs[-1].id): True}})
     result = await telegram.configure(key, 1, "browse_more", page)
-    assert not result["more"] and len(result["chats"]) == 1 and calls == [(20, 0), (20, 20)]
+    assert not result["more"] and len(result["chats"]) == 1 and calls == [(60, 0), (60, 20)]
     await telegram.configure(key, 1, "browse_set", {**page, "changes": {target: False}})
     assert all(row["chat_id"] != dialogs[0].id for row in await telegram.list_chats(key))
     with pytest.raises(ToolError):

@@ -293,16 +293,26 @@ def test_connector_before_telegram_login(community, tmp_path):
                 return response.json()["result"]
 
             assert rpc("initialize", protocolVersion="2025-06-18", capabilities={}, clientInfo={"name":"test","version":"1"})["serverInfo"]
-            assert {t["name"] for t in rpc("tools/list")["tools"]} == {"list_chats", "get_messages"}
+            assert {t["name"] for t in rpc("tools/list")["tools"]} == {"list_chats", "get_messages", "get_attachment", "prepare_message"}
             assert rpc("tools/call", name="list_chats", arguments={})["structuredContent"] == {"chats": []}
             assert rpc("tools/call", name="list_chats", arguments={"query": "test", "limit": 5})["structuredContent"] == {
                 "chats": [], "has_more": False, "next_cursor": None}
             assert rpc("tools/call", name="get_messages", arguments={"chat_id": 42, "query": "example"})["isError"]
             assert rpc("tools/call", name="get_messages", arguments={"chat_id": 42, "include_source": True})["isError"]
+            assert rpc("tools/call", name="get_attachment", arguments={"chat_id": 42, "message_id": 1})["isError"]
+            arguments = {"chat_id": 42, "text": "Test message", "request_id": "operation-1"}
+            headers["X-Cloud-Write-Grant"] = "forged-example-grant"
+            denied = rpc("tools/call", name="prepare_message", arguments=arguments)
+            assert denied["isError"] and "Разрешите действия" in str(denied["content"])
             assert not slot.encrypted.path.exists()
             dashboard = mini_call(http, "status").json()
             assert dashboard["step"] == "phone"
             grant, = dashboard["connections"]
+            assert not grant["write"] and grant["domain"]
+            changed = mini_call(http, "write_access", {"id": grant["id"], "enabled": True}).json()
+            assert changed["connections"][0]["write"]
+            denied = rpc("tools/call", name="prepare_message", arguments=arguments)
+            assert denied["isError"] and "Доступ к чатам" in str(denied["content"])
             assert not mini_call(http, "detach", grant["id"]).json()["connections"]
             assert http.post("/mcp", headers=headers).status_code == 401
 

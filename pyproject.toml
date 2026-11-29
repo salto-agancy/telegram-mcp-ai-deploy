@@ -30,6 +30,7 @@ dependencies = [
     "pydantic-settings",
     "pyyaml",
     "qrcode[pil]",
+    "pypdf>=7.2.0",
 ]
 
 [project.optional-dependencies]

@@ -7,6 +7,10 @@ All notable changes follow [Keep a Changelog](https://keepachangelog.com/en/1.1.
 
 ### Added
 
+- Cloud pilot attachment reading for voice transcripts, images, PDF and DOCX,
+  and source links from formatted Telegram posts.
+- Cloud pilot delivery settings per chat and per OAuth app. Drafts and
+  confirmation requests are visible in the Mini App. Read-only remains the default.
 - `transcribe_voice_message`: read-only text of one voice note or round video by
   `chat_id` + `message_id`. Prefers the transcription Telegram already produced and
   reuses the existing cache, so a repeat read costs no new recognition and says so
@@ -27,6 +31,9 @@ All notable changes follow [Keep a Changelog](https://keepachangelog.com/en/1.1.
   chat from the selection blocks it even if another enabled folder contains it.
 
 ### Fixed
+
+- Opening a Telegram folder now loads its explicitly included and pinned chats
+  first, even when they are absent from the recent account-wide dialogs.
 
 ## [0.35.0] - 2026-09-17
 
