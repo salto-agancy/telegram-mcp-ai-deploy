@@ -10,10 +10,13 @@
 article { max-width:440px; margin:4vh auto; background:var(--surface); border-radius:20px; padding:22px } h1 {font-size:30px;line-height:1.12;letter-spacing:-.035em;margin:0 0 16px}
 p {margin:12px 0;overflow-wrap:anywhere} code {overflow-wrap:anywhere} input,button {font:inherit} button,input:not([type=checkbox]) {width:100%;min-height:46px;border-radius:12px;border:0;padding:10px 12px;margin:5px 0}
 button {background:var(--bg);color:var(--text);font-weight:600} button.primary {background:var(--blue);color:var(--tg-theme-button-text-color,#fff)}
+button.folder-on {background:#d4f5df;color:#14532d;animation:connected .25s ease-out} .connected-label {color:#167342;font-weight:600}
+@keyframes connected {from{transform:scale(.97);opacity:.7}to{transform:scale(1);opacity:1}}
+@media (prefers-color-scheme:dark) {button.folder-on {background:#173e29;color:#c5f7d4} .connected-label {color:#a5ebbb}}
 button:active {opacity:.75} :focus-visible {outline:2px solid var(--blue);outline-offset:2px} label {display:block;padding:10px 0} label[hidden],[hidden] {display:none}
 .challenge {font:600 36px ui-monospace,monospace;letter-spacing:.16em}
 #messages:empty {display:none} #messages[data-busy=true]::before {content:"";display:inline-block;width:.85em;height:.85em;margin-right:.55em;border:2px solid currentColor;border-right-color:transparent;border-radius:50%;animation:spin .85s linear infinite}
-@keyframes spin {to{transform:rotate(1turn)}} @media(prefers-reduced-motion:reduce){#messages[data-busy=true]::before{animation:none}}
+@keyframes spin {to{transform:rotate(1turn)}} @media(prefers-reduced-motion:reduce){#messages[data-busy=true]::before,button.folder-on{animation:none}}
 </style>
 <article><h1 id="title">Telegram MCP</h1><p id="messages" role="status" aria-live="polite" data-busy="true">Открываем приложение…</p><main id="panel"></main></article>
 <script src="https://telegram.org/js/telegram-web-app.js"></script>
@@ -109,14 +112,17 @@ function render(data) {
     button('Добавить чат', () => api('link_add', link.value.trim())).className = 'primary';
     for (const chat of data.chats ?? []) {
       const row = show('p', chat.name + ' ');
+      show('span', '✓ Подключён ', {className:'connected-label'}, row);
       show('button', 'Убрать', {onclick:()=>api('peer_remove', chat.id)}, row);
     }
     show('p', 'Папки Telegram');
     show('p', 'Новые чаты папки автоматически доступны ИИ. Удаление из всех выбранных папок закроет доступ, если чат не добавлен отдельно.');
     for (const folder of data.folders ?? []) {
       const row = show('p', folder.name + ' ');
-      show('button', folder.enabled ? 'Отключить' : 'Подключить',
-        {onclick:()=>api(folder.enabled ? 'folder_remove' : 'folder_add', folder.id)}, row);
+      show('button', folder.enabled ? '✓ Подключено · отключить' : 'Подключить',
+        {className:folder.enabled ? 'folder-on' : '', ariaPressed:String(folder.enabled),
+         ariaLabel:(folder.enabled ? 'Отключить папку ' : 'Подключить папку ') + folder.name,
+         onclick:()=>api(folder.enabled ? 'folder_remove' : 'folder_add', folder.id)}, row);
     }
     button('Обновить список', () => api('folders'));
     button('Готово', () => api('status'));

@@ -47,6 +47,12 @@ setTimeout(async()=>{
   await add.onclick();
   const call=calls.find(([url])=>url.endsWith('/link_add'));
   if(!call||JSON.parse(call[1].body).value!==input.value)process.exit(2);
+  context.render({step:'access',chats:[{id:'3',name:'Чат'}],folders:[{id:'2',name:'Тест',enabled:true}]});
+  const enabled=nodes.find(n=>n.tag==='button'&&n.className==='folder-on');
+  if(!enabled||enabled.ariaPressed!=='true'||!enabled.textContent.includes('✓ Подключено')||
+     !nodes.some(n=>n.className==='connected-label'))process.exit(3);
+  await enabled.onclick();
+  if(!calls.some(([url])=>url.endsWith('/folder_remove')))process.exit(4);
 },30);
 """
     html = (Path(__file__).parents[1] / "src/cloud_mini.html").read_text()
