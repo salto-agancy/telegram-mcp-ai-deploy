@@ -678,7 +678,7 @@ const app={initData:'hash=fixture',ready(){},isVersionAtLeast(){return false},
 const context={window:{Telegram:{WebApp:app}},document,URLSearchParams,
   sessionStorage:{getItem(){return null},setItem(){}},
   fetch:async url=>({ok:true,json:async()=>url.endsWith('/session')?{nonce:'fixture'}:{step:'phone'}}),
-  setTimeout};
+  setTimeout,clearInterval};
 vm.runInNewContext(html.split('<script>')[1].split('</script>')[0],context);
 setTimeout(()=>{if(title.textContent!=='Подключить Telegram'||!nodes.some(n=>n.tag==='input')) process.exit(1)},20);
 """
@@ -698,7 +698,7 @@ setTimeout(()=>{if(title.textContent!=='Подключить Telegram'||!nodes.s
         launch = http.post("/app/api/session", headers={"origin": ISSUER,
                            "x-telegram-init-data": str(httpx.QueryParams(fields))})
         assert launch.status_code == 200 and launch.json()["nonce"]
-        for action in ("status", "phone", "code", "password", "chats", "more", "decision"):
+        for action in ("status", "phone", "code", "password", "chats", "more", "decision", "browse", "browse_more", "browse_set"):
             response = http.post(f"/app/api/{action}", headers={"origin": ISSUER, "x-cloud-nonce": "invalid"},
                                  json={"proof": "0" * 64, "value": None})
             assert response.status_code == 403

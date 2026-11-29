@@ -22,6 +22,10 @@ All notable changes follow [Keep a Changelog](https://keepachangelog.com/en/1.1.
 
 ### Changed
 
+- The cloud Mini App shows loading placeholders, uses Telegram's in-app back
+  button, and lets users browse chats and folders in batches of 20. Removing a
+  chat from the selection blocks it even if another enabled folder contains it.
+
 ### Fixed
 
 ## [0.35.0] - 2026-09-17

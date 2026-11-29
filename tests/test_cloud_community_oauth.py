@@ -267,6 +267,10 @@ def test_removed_login_paths(community):
         script = page.partition('<script>')[2].partition('</script>')[0]
         digest = base64.b64encode(hashlib.sha256(script.encode()).digest()).decode()
         assert f"'sha256-{digest}'" in response.headers['content-security-policy']
+        assert f"{ISSUER}/app/api/menu.js" in response.headers["content-security-policy"]
+        menu = http.get("/app/api/menu.js")
+        assert menu.status_code == 200 and "text/javascript" in menu.headers["content-type"]
+        assert "Сообщения проходят через сервер владельца" in menu.text
         assert "requestContact" in page
         assert "не записываются на диск" in page
         assert "Это не код входа в Telegram" in page

@@ -13,7 +13,7 @@ from urllib.parse import parse_qsl, urlsplit
 
 import httpx
 from cryptography.exceptions import InvalidTag
-from starlette.responses import HTMLResponse, JSONResponse
+from starlette.responses import HTMLResponse, JSONResponse, Response
 from starlette.routing import Route
 
 from src.cloud_bot import telegram_api
@@ -79,8 +79,14 @@ class MiniApp:
         html = "\n".join(line.lstrip(" \t") for line in html.split("\n"))
         script = html.partition("<script>")[2].partition("</script>")[0]
         script_hash = base64.b64encode(hashlib.sha256(script.encode()).digest()).decode()
-        csp = f"default-src 'none'; connect-src 'self'; style-src 'unsafe-inline'; script-src https://telegram.org 'sha256-{script_hash}'; base-uri 'none'"
+        menu_sources = " ".join(f"{origin}/app/api/menu.js" for origin in {self.issuer, self.human_origin} if origin)
+        csp = (f"default-src 'none'; connect-src 'self'; style-src 'unsafe-inline'; "
+               f"script-src https://telegram.org {menu_sources} 'sha256-{script_hash}'; base-uri 'none'")
         return HTMLResponse(html, headers={**NO_STORE, "Content-Security-Policy": csp})
+
+    async def menu(self, request):
+        script = Path(__file__).with_name("cloud_menu.js").read_bytes()
+        return Response(script, media_type="text/javascript", headers=NO_STORE)
 
     def open_launch(self, request):
         now = int(time.time())
@@ -130,7 +136,8 @@ class MiniApp:
     async def action(self, slot, key, user, start_param, action, value):
         management = {"api_key", "detach", "decision"}
         if action not in {"status", "phone", "code", "password", "chats", "edit", "more", "delete", "check",
-                          "access", "folders", "folder_add", "folder_remove", "peer_remove", "link_add", "link_more"} | management:
+                          "access", "folders", "folder_add", "folder_remove", "peer_remove", "link_add", "link_more",
+                          "browse", "browse_more", "browse_set"} | management:
             raise ValueError
         reply = await self.call(slot, key, "/setup", {"action": "status" if action in management else action, "user_id": user, "value": value})
         result = reply.json()
@@ -180,4 +187,5 @@ class MiniApp:
             pass
 
     def routes(self):
-        return [Route("/app", self.page), Route("/app/api/{action}", self.api, methods=["POST"])]
+        return [Route("/app", self.page), Route("/app/api/menu.js", self.menu),
+                Route("/app/api/{action}", self.api, methods=["POST"])]

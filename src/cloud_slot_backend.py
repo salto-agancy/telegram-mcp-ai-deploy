@@ -5,6 +5,7 @@ import json
 import math
 import os
 import re
+import secrets
 import time
 from base64 import b64decode, b64encode
 from contextlib import suppress
@@ -55,6 +56,112 @@ class SlotTelegram(TelegramChat):
         super().__init__(path)
         self.encrypted = SessionFile(path, slot)
         self.access_retry_at = 0
+        self.browser = None
+
+    async def browse(self, key, state, action, value):
+        if action == "browse":
+            if not isinstance(value, str) or not re.fullmatch(r"all|manual|[0-9]{1,10}", value):
+                raise ValueError
+            session = {"folder": value, "id": secrets.token_urlsafe(18), "offset": {},
+                       "peers": {}, "more": True, "manual": list(state["peers"]) if value == "manual" else []}
+            self.browser = session
+
+            def expire():
+                if self.browser is session:
+                    self.browser = None
+
+            asyncio.get_running_loop().call_later(600, expire)
+        else:
+            session = self.browser
+            if session is None or not isinstance(value, dict) or value.get("page") != session["id"]:
+                return {"error": "Список устарел. Вернитесь назад и откройте его снова."}  # noqa: RUF001
+
+        if action == "browse_set":
+            changes = value.get("changes")
+            if (not isinstance(changes, dict) or not 1 <= len(changes) <= 100
+                    or any(i not in session["peers"] or type(enabled) is not bool for i, enabled in changes.items())):
+                raise ValueError
+            excluded = state.setdefault("excluded", {})
+            for chat_id, enabled in changes.items():
+                if enabled:
+                    excluded.pop(chat_id, None)
+                    state["peers"][chat_id] = session["peers"][chat_id]
+                else:
+                    state["peers"].pop(chat_id, None)
+                    excluded[chat_id] = True
+            self.save_state(key, state)
+            return {"step": "browse_saved", "changes": changes}
+
+        remaining = math.ceil(self.access_retry_at - time.monotonic())
+        if remaining > 0:
+            return {"error": "Telegram попросил подождать.", "retry_after": remaining}
+        if not session["more"]:
+            raise ValueError
+
+        if session["folder"] == "manual":
+            ids = session["manual"][:20]
+            peers = {i: state["peers"][i] for i in ids if i in state["peers"]}
+            rows = await self.run(state, lambda client: self.manual_chats(client, peers)) if peers else []
+            session["manual"] = session["manual"][20:]
+            session["peers"].update(peers)
+            session["more"] = bool(session["manual"])
+            return {"step": "browse", "page": session["id"], "more": session["more"],
+                    "chats": [{**row, "enabled": True} for row in rows]}
+
+        async def page(client):
+            folder_id = session["folder"]
+            filters = []
+            if folder_id != "all" or state.get("folders"):
+                filters = [f for f in (await client(GetDialogFiltersRequest())).filters if hasattr(f, "id")]
+            target = next((f for f in filters if str(f.id) == folder_id), None)
+            if folder_id != "all" and target is None:
+                raise ValueError
+            active = [f for f in filters if state.get("folders", {}).get(str(f.id)) == folder_fingerprint(f)]
+            dialogs = await client.get_dialogs(limit=20, **session["offset"])
+            rows, peers, defaults = [], {}, {}
+            for dialog in dialogs:
+                chat_id = str(dialog.id)
+                if not dialog.input_entity or chat_id in session["peers"] or chat_id in peers:
+                    continue
+                if target is not None and not await folder_matches(client, target, dialog, defaults, state["user"]):
+                    continue
+                try:
+                    peer = self.readable_peer(dialog.entity)
+                except (TypeError, ValueError):
+                    continue
+                enabled = chat_id in state["peers"]
+                if not enabled and chat_id not in state.get("excluded", {}):
+                    for folder in active:
+                        if await folder_matches(client, folder, dialog, defaults, state["user"]):
+                            enabled = True
+                            break
+                peers[chat_id] = b64encode(bytes(peer)).decode()
+                rows.append({"id": chat_id, "name": dialog.name or "Чат", "enabled": enabled})
+            last = next((d for d in reversed(dialogs) if d.message and d.input_entity), None)
+            offset = {} if last is None else {"offset_date": last.date, "offset_id": last.message.id,
+                                               "offset_peer": last.input_entity, "ignore_pinned": True}
+            return rows, peers, offset, len(dialogs) == 20
+
+        rows, peers, offset, full = await self.run(state, page)
+        session["more"] = bool(full and offset and offset != session["offset"])
+        session["offset"] = offset
+        session["peers"].update(peers)
+        return {"step": "browse", "page": session["id"],
+                "chats": rows, "more": session["more"]}
+
+    async def manual_chats(self, client, peers):
+        if not peers:
+            return []
+        ids = list(peers)
+        inputs = [self.decode_peer(peers[i]) for i in ids]
+        try:
+            entities = [await client.get_entity(inputs[0])] if len(inputs) == 1 else await client.get_entity(inputs)
+            titles = {i: utils.get_display_name(entity) for i, entity in zip(ids, entities, strict=True)}
+        except FloodWaitError:
+            raise
+        except (ValueError, KeyError, RPCError):
+            titles = {}
+        return [{"id": i, "name": titles.get(i) or "Чат " + i} for i in ids]
 
     def state(self, key):
         return json.loads(self.encrypted.read(key))
@@ -151,17 +258,10 @@ class SlotTelegram(TelegramChat):
             known = {item["id"] for item in folders}
             folders.extend({"id": i, "name": "Недоступная папка", "enabled": True}
                            for i in state.get("folders", {}) if i not in known)
-            chats = []
-            for chat_id, encoded in state["peers"].items():
-                try:
-                    entity = await client.get_entity(self.decode_peer(encoded))
-                    title = utils.get_display_name(entity) or "Чат"
-                except FloodWaitError:
-                    raise
-                except (ValueError, RPCError):
-                    title = "Чат " + chat_id
-                chats.append({"id": chat_id, "name": title})
-            return {"step": "access", "folders": folders, "chats": chats}
+            peers = dict(list(state["peers"].items())[:20])
+            chats = await self.manual_chats(client, peers)
+            return {"step": "access", "folders": folders, "chats": chats,
+                    "more_manual": len(state["peers"]) > len(peers)}
 
         async def view():
             def offline(notice, retry_after=0):
@@ -183,6 +283,7 @@ class SlotTelegram(TelegramChat):
 
         if action in {"access", "folders"}:
             self.pending = None
+            self.browser = None
             return await view()
         remaining = math.ceil(self.access_retry_at - time.monotonic())
         if remaining > 0 and action in {"folder_add", "link_add", "link_more"}:
@@ -213,6 +314,7 @@ class SlotTelegram(TelegramChat):
                     return self.readable_peer(await client.get_entity(target))
                 peer = await self.run(state, resolve)
                 state["peers"][str(utils.get_peer_id(peer))] = b64encode(bytes(peer)).decode()
+                state.get("excluded", {}).pop(str(utils.get_peer_id(peer)), None)
                 self.save_state(key, state)
                 return await view()
             target = str(utils.get_peer_id(PeerChannel(target)))
@@ -229,6 +331,7 @@ class SlotTelegram(TelegramChat):
             peer = await self.run(state, from_folders)
             if peer:
                 state["peers"][target] = b64encode(bytes(peer)).decode()
+                state.get("excluded", {}).pop(target, None)
                 self.save_state(key, state)
                 return await view()
             pending = {"user": user, "step": "link_search", "target": target, "count": 0}
@@ -250,6 +353,7 @@ class SlotTelegram(TelegramChat):
                 if str(dialog.id) == pending["target"] and dialog.input_entity:
                     self.readable_peer(dialog.entity, private=True)
                     state["peers"][pending["target"]] = b64encode(bytes(utils.get_input_peer(dialog.input_entity))).decode()
+                    state.get("excluded", {}).pop(pending["target"], None)
                     self.save_state(key, state)
                     self.pending = None
                     return await view()
@@ -325,12 +429,15 @@ class SlotTelegram(TelegramChat):
                     pass
             self.encrypted.delete()
             self.pending = None
+            self.browser = None
             return {"step": "deleted"}
         if action == "edit" and not state and pending and pending.get("step") == "authenticated" and pending.get("session"):
             state = {"user": user, "session": pending["session"], "peers": {}}
             self.encrypted.write(key, json.dumps(state).encode())
         if action in {"access", "folders", "folder_add", "folder_remove", "peer_remove", "link_add", "link_more"} and state:
             return await self.access(key, state, user, action, value, pending)
+        if action in {"browse", "browse_more", "browse_set"} and state:
+            return await self.browse(key, state, action, value)
         if action == "edit" and state:
             pending = {"user": user, "step": "chats", "session": state["session"],
                        "choices": {}, "selected": list(state["peers"]),
@@ -348,7 +455,10 @@ class SlotTelegram(TelegramChat):
             if not isinstance(value, list) or not value or any(i not in choices for i in value):
                 raise ValueError
             unseen = {i: peer for i, peer in pending.get("existing_peers", {}).items() if i not in choices}
-            state = {"user": user, "session": pending["session"], "peers": {**unseen, **{i: choices[i][1] for i in value}}}
+            selected = {**unseen, **{i: choices[i][1] for i in value}}
+            state = {**(state or {}), "user": user, "session": pending["session"], "peers": selected}
+            for chat_id in selected:
+                state.get("excluded", {}).pop(chat_id, None)
             self.encrypted.write(key, json.dumps(state).encode())
             self.pending = None
             return {"step": "connected"}
@@ -368,16 +478,21 @@ class SlotTelegram(TelegramChat):
             if me is None or me.id != state["user"]:
                 return {"step": "check", "telegram": False, "chat": "none"}
             peer = self.decode_peer(next(iter(state["peers"].values()))) if state["peers"] else None
+            excluded = state.get("excluded", {})
             folders = await selected_folders(client, state.get("folders", {})) if peer is None else []
             if peer is None:
                 for folder in folders:
-                    peers = getattr(folder, "pinned_peers", []) + getattr(folder, "include_peers", [])
+                    peers = {i: p for i, p in peer_map(
+                        getattr(folder, "pinned_peers", []) + getattr(folder, "include_peers", []), state["user"]
+                    ).items() if i not in excluded}
                     if peers:
-                        peer = peers[0]
+                        peer = next(iter(peers.values()))
                         break
             if peer is None and folders:
                 defaults = {}
                 async for dialog in client.iter_dialogs():
+                    if str(dialog.id) in excluded:
+                        continue
                     for folder in folders:
                         if await folder_matches(client, folder, dialog, defaults, state["user"]):
                             peer = utils.get_input_peer(dialog.input_entity)
@@ -498,6 +613,8 @@ class SlotTelegram(TelegramChat):
                     return paginated and len(result) > page_size
 
                 for chat_id, peer in peers.items():
+                    if chat_id in state.get("excluded", {}):
+                        continue
                     try:
                         entity = await client.get_entity(peer)
                     except ValueError:
@@ -509,6 +626,8 @@ class SlotTelegram(TelegramChat):
                 if dynamic:
                     defaults = {}
                     async for dialog in client.iter_dialogs():
+                        if str(dialog.id) in state.get("excluded", {}):
+                            continue
                         for folder in folders:
                             if await folder_matches(client, folder, dialog, defaults, state["user"]):
                                 if append(str(dialog.id), dialog.name):
@@ -523,6 +642,8 @@ class SlotTelegram(TelegramChat):
             if not self.encrypted.path.exists():
                 raise ToolError("Доступ к чатам ещё не настроен. Чтение сообщений закрыто.")
             state = self.state(key)
+            if str(chat_id) in state.get("excluded", {}):
+                raise ToolError("Этот чат не разрешён. Измените доступ в Telegram.")
             encoded = state["peers"].get(str(chat_id))
             if encoded is None and not state.get("folders"):
                 raise ToolError("Этот чат не разрешён. Измените доступ в Telegram.")

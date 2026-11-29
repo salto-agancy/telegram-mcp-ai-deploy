@@ -28,26 +28,35 @@ from src.cloud_slot_backend import SlotTelegram
 @pytest.mark.skipif(shutil.which("node") is None, reason="Node is required to exercise the Mini App")
 def test_access_screen_submits_link_and_folder_without_listing_all_chats():
     script = r"""
-const fs=require('fs'),vm=require('vm'),html=fs.readFileSync(0,'utf8'),nodes=[],calls=[],copied=[];
-let now=1000,timer;
+const fs=require('fs'),vm=require('vm'),[html,menuScript]=JSON.parse(fs.readFileSync(0,'utf8')),nodes=[],calls=[],copied=[];
+let now=1000,timer,nativeBack;
 function el(tag){return {tag,dataset:{},children:[],append(...x){this.children.push(...x)},
   replaceChildren(){this.children=[]},textContent:'',value:''}}
 const panel=el('main'),title=el('h1'),messages=el('p');
 const document={querySelector(s){return {'#panel':panel,'#title':title,'#messages':messages}[s]},
   createElement(tag){const n=el(tag);nodes.push(n);return n}};
 const app={initData:'hash=fixture',ready(){},isVersionAtLeast(){return false},
+  BackButton:{onClick(fn){nativeBack=fn},show(){},hide(){}},
   CloudStorage:{getItem(k,cb){cb(null,'a'.repeat(64))}}};
 const context={window:{Telegram:{WebApp:app}},document,URLSearchParams,
   sessionStorage:{getItem(){return null},setItem(){}},setTimeout,Date:{now:()=>now},
   setInterval(fn){timer=fn;return 1},clearInterval(){},navigator:{clipboard:{writeText:async text=>copied.push(text)}},
-  fetch:async (url,opts)=>{calls.push([url,opts]);return {ok:true,json:async()=>
-    url.endsWith('/session')?{nonce:'fixture'}:{step:'authenticated'}}}};
-vm.runInNewContext(html.split('<script>')[1].split('</script>')[0],context);
+  fetch:async (url,opts)=>{
+    calls.push([url,opts]);
+    const path=url.split('/').at(-1), data=JSON.parse(opts.body??'{}');
+    return {ok:true,json:async()=>({session:{nonce:'fixture'},access:{step:'access'},
+      browse:{step:'browse',page:'fixture',more:true,chats:[{id:'1',name:'Первый',enabled:true}]},
+      browse_more:{step:'browse',page:'fixture',more:false,chats:[{id:'2',name:'Второй',enabled:false}]},
+      browse_set:{step:'browse_saved',changes:data.value?.changes}
+    })[path]??{step:'authenticated'}};
+  }};
+vm.runInNewContext(menuScript.replaceAll('export function', 'function')+'\n'+
+  html.split('<script>')[1].split('</script>')[0]+'\nmenu={renderMenu,canLeave};',context);
 setTimeout(async()=>{
   context.render({step:'access',chats:[],folders:[{id:'2',name:'Тест',enabled:false}]});
   const input=nodes.find(n=>n.tag==='input');input.value='https://t.me/c/123/4';
   const add=nodes.find(n=>n.tag==='button'&&n.textContent==='Добавить чат');
-  if(!add||!nodes.some(n=>n.textContent==='Подключить'))process.exit(1);
+  if(!add||!nodes.some(n=>n.textContent==='Подключить всю папку'))process.exit(1);
   await add.onclick();
   const call=calls.find(([url])=>url.endsWith('/link_add'));
   if(!call||JSON.parse(call[1].body).value!==input.value)process.exit(2);
@@ -57,18 +66,28 @@ setTimeout(async()=>{
      !nodes.some(n=>n.className==='connected-label'))process.exit(3);
   await enabled.onclick();
   if(!calls.some(([url])=>url.endsWith('/folder_remove')))process.exit(4);
+  await nodes.find(n=>n.textContent==='Тест \u203a').onclick();
+  const first=nodes.find(n=>n.type==='checkbox');first.checked=false;first.onchange();
+  await nodes.find(n=>n.textContent==='Загрузить ещё').onclick();
+  const current=panel.children.filter(n=>n.tag==='label').map(n=>n.children[0]);
+  if(current.length!==2||current[0].checked)process.exit(9);
+  await panel.children.find(n=>n.textContent==='Сохранить доступ').onclick();
+  if(JSON.parse(calls.at(-1)[1].body).value.changes['1']!==false)process.exit(10);
+  await nativeBack();
+  if(!calls.at(-1)[0].endsWith('/access'))process.exit(11);
   context.render({step:'connected',mcp_url:'https://mcp.example/mcp'});
   const card=nodes.find(n=>n.className==='example');
   const copy=card.children.find(n=>n.tag==='button');await copy.onclick();
-  if(!copied[0].includes('ежедневные сценарии')||!copied[0].includes('доступных чатов'))process.exit(5);
+  if(!copied[0].includes('ежедневных сценария')||!copied[0].includes('доступных чатов'))process.exit(5);
   context.countdown(2);if(!messages.textContent.includes('2 сек'))process.exit(6);
   now+=2000;timer();if(messages.textContent!=='Можно повторить.')process.exit(7);
   context.render({step:'check',telegram:true,chat:'ok',ai_connected:false});
   if(!nodes.some(n=>n.textContent==='✓ Чат доступен')||!nodes.some(n=>n.textContent==='Подключите ИИ.'))process.exit(8);
 },30);
 """
-    html = (Path(__file__).parents[1] / "src/cloud_mini.html").read_text()
-    subprocess.run(["node", "-e", script], input=html, text=True, check=True, timeout=10)
+    src = Path(__file__).parents[1] / "src"
+    files = [(src / name).read_text() for name in ("cloud_mini.html", "cloud_menu.js")]
+    subprocess.run(["node", "-e", script], input=json.dumps(files), text=True, check=True, timeout=10)
 
 
 def folder(**kwargs):
@@ -82,6 +101,61 @@ def dialog(peer, *, archived=False, unread=0, mentions=0, muted=None):
     return SimpleNamespace(id=utils.get_peer_id(peer), input_entity=peer, dialog=raw,
                            is_user=False, is_group=True, is_channel=True,
                            entity=SimpleNamespace(), name="Тестовый чат")
+
+
+@pytest.mark.asyncio
+async def test_browse_pages_save_selection_and_deny_across_folders(tmp_path, monkeypatch):
+    first, second = folder(groups=True), folder()
+    second.id = 3
+    dialogs = [dialog(InputPeerChannel(i, 99)) for i in range(1, 22)]
+    for i, item in enumerate(dialogs, 1):
+        item.message = SimpleNamespace(id=i)
+        item.date = None
+        item.entity = item.input_entity
+    second.include_peers = [dialogs[0].input_entity]
+    telegram = SlotTelegram(tmp_path / "session.aes", 1)
+    key = secrets.token_bytes(32)
+    telegram.save_state(key, {"user": 1, "session": "fixture", "peers": {},
+                              "folders": {"2": folder_fingerprint(first), "3": folder_fingerprint(second)}})
+    calls = []
+
+    class Client:
+        async def __call__(self, request):
+            return SimpleNamespace(filters=[first, second])
+
+        async def get_dialogs(self, *, limit, offset_id=0, **kwargs):
+            calls.append((limit, offset_id))
+            return dialogs[offset_id:offset_id + limit]
+
+        async def iter_dialogs(self):
+            for item in dialogs:
+                yield item
+
+        async def get_entity(self, peer):
+            return peer
+
+        async def get_messages(self, peer, **kwargs):
+            assert peer == dialogs[0].input_entity
+            return []
+
+    async def run(state, operation):
+        return await operation(Client())
+
+    monkeypatch.setattr(telegram, "run", run)
+    result = await telegram.configure(key, 1, "browse", "2")
+    assert result["more"] and len(result["chats"]) == 20 and result["chats"][0]["enabled"]
+    page = {"page": result["page"]}
+    target = str(dialogs[0].id)
+    with pytest.raises(ValueError):
+        await telegram.configure(key, 1, "browse_set", {**page, "changes": {str(dialogs[-1].id): True}})
+    result = await telegram.configure(key, 1, "browse_more", page)
+    assert not result["more"] and len(result["chats"]) == 1 and calls == [(20, 0), (20, 20)]
+    await telegram.configure(key, 1, "browse_set", {**page, "changes": {target: False}})
+    assert all(row["chat_id"] != dialogs[0].id for row in await telegram.list_chats(key))
+    with pytest.raises(ToolError):
+        await telegram.messages(key, dialogs[0].id, "", 1, None)
+    await telegram.configure(key, 1, "browse_set", {**page, "changes": {target: True}})
+    assert (await telegram.messages(key, dialogs[0].id, "", 1, None))["messages"] == []
 
 
 @pytest.mark.asyncio
