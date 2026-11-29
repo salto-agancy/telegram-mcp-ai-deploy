@@ -11,6 +11,7 @@ article { max-width:440px; margin:4vh auto; background:var(--surface); border-ra
 p {margin:12px 0;overflow-wrap:anywhere} code {overflow-wrap:anywhere} input,button {font:inherit} button,input:not([type=checkbox]) {width:100%;min-height:46px;border-radius:12px;border:0;padding:10px 12px;margin:5px 0}
 button {background:var(--bg);color:var(--text);font-weight:600} button.primary {background:var(--blue);color:var(--tg-theme-button-text-color,#fff)}
 button.folder-on {background:#d4f5df;color:#14532d;animation:connected .25s ease-out} .connected-label {color:#167342;font-weight:600}
+.example {position:relative;background:var(--bg);border-radius:12px;padding:42px 12px 8px}.example button {position:absolute;right:8px;top:4px;width:auto;min-height:32px;margin:0;padding:4px 8px}
 @keyframes connected {from{transform:scale(.97);opacity:.7}to{transform:scale(1);opacity:1}}
 @media (prefers-color-scheme:dark) {button.folder-on {background:#173e29;color:#c5f7d4} .connected-label {color:#a5ebbb}}
 button:active {opacity:.75} :focus-visible {outline:2px solid var(--blue);outline-offset:2px} label {display:block;padding:10px 0} label[hidden],[hidden] {display:none}
@@ -24,7 +25,7 @@ button:active {opacity:.75} :focus-visible {outline:2px solid var(--blue);outlin
 const app = window.Telegram?.WebApp;
 const panel = document.querySelector('#panel');
 const messages = document.querySelector('#messages');
-let proof, nonce;
+let proof, nonce, waitTimer;
 function show(tag, text, attrs={}, parent=panel) {
   const el = document.createElement(tag);
   el.textContent = text;
@@ -38,11 +39,32 @@ function storage(method, ...args) {
 }
 function closed() { button('Закрыть', () => app.close()).className = 'primary'; }
 function heading(text) { document.querySelector('#title').textContent = text; }
+async function copy(text, element) {
+  try { await navigator.clipboard.writeText(text); messages.textContent='Скопировано.'; }
+  catch {
+    try { window.getSelection().selectAllChildren(element); if (!document.execCommand('copy')) throw Error(); messages.textContent='Скопировано.'; }
+    catch { messages.textContent='Выделите текст и скопируйте.'; }
+  }
+}
+function countdown(seconds) {
+  clearInterval(waitTimer); const until=Date.now()+seconds*1000;
+  const tick=()=>{const n=Math.max(0,Math.ceil((until-Date.now())/1000));
+    messages.textContent=n ? 'Повторите через '+n+' сек.' : 'Можно повторить.';
+    if(!n) clearInterval(waitTimer);};
+  tick(); waitTimer=setInterval(tick,1000);
+}
+function example() {
+  const text='Помоги применить Telegram MCP: задай вопросы, предложи ежедневные сценарии анализа доступных чатов и указывай источники.';
+  const box=show('div','',{className:'example'});
+  const content=show('p',text,{},box);
+  show('button','Скопировать',{onclick:()=>copy(text,content)},box);
+}
 function receipt(allowed, linked) {
   panel.replaceChildren();
   heading(allowed ? 'Подтверждение принято' : 'Запрос отклонён');
   if (allowed && !linked) show('p', 'Доступа к чатам пока нет.');
-  show('p', 'Ответ сохранён. Вернитесь в окно, где начали подключение.');
+  show('p', 'Вернитесь в окно подключения.');
+  if (allowed && linked) example();
   closed();
 }
 async function api(action, value) {
@@ -56,13 +78,15 @@ async function api(action, value) {
     if (data.error || !response.ok) {
       if (data.step === 'authenticated') render(data);
       messages.textContent = data.error || 'Запрос не выполнен. Откройте приложение заново.';
+      if (data.retry_after) countdown(data.retry_after);
       return;
     }
     messages.textContent = '';
     if (typeof data.decision_recorded === 'boolean') return receipt(data.decision_recorded, data.step === 'connected');
     render(data);
+    if (data.retry_after) countdown(data.retry_after);
   } catch {
-    messages.textContent = 'Ответ сервера не получен. Откройте исходное окно и проверьте состояние подключения.';
+    messages.textContent = 'Проверьте соединение и повторите.';
   } finally {
     messages.dataset.busy = 'false';
     panel.inert = false;
@@ -72,9 +96,9 @@ function render(data) {
   panel.replaceChildren();
   if (data.step === 'phone' || data.step === 'code' || data.step === 'password') {
     const copy = {
-      phone: ['Подключить Telegram', 'Поделитесь номером аккаунта, в котором открыт этот бот.', 'Номер Telegram в формате +…'],
-      code: ['Код из Telegram', 'Закройте Mini App, прочитайте код в Telegram и снова откройте Mini App из бота. Этот шаг сохранится 5 минут.', 'Код из Telegram'],
-      password: ['Пароль Telegram', 'Введите пароль двухэтапной проверки. Он используется только для входа и не сохраняется.', 'Пароль двухэтапной проверки']
+      phone: ['Подключить Telegram', 'Укажите номер Telegram.', 'Номер Telegram в формате +…'],
+      code: ['Код из Telegram', 'Закройте Mini App, посмотрите код в Telegram и вернитесь.', 'Код из Telegram'],
+      password: ['Пароль Telegram', 'Введите пароль двухэтапной проверки.', 'Пароль двухэтапной проверки']
     }[data.step];
     heading(copy[0]);
     show('p', copy[1]);
@@ -96,18 +120,18 @@ function render(data) {
       api(data.step, value);
     }).className = data.step === 'phone' ? '' : 'primary';
     if (data.step === 'code') button('Закрыть и посмотреть код', () => app.close());
-    show('p', 'Номер, код и пароль не записываются на диск и не попадают в логи. Незавершённый вход удаляется через 5 минут.');
+    show('p', 'Номер, код и пароль не записываются на диск и в логи. Вход: 5 минут.');
   } else if (data.step === 'authenticated') {
     heading('Telegram подключён');
-    show('p', 'Вход выполнен. Добавьте чат по ссылке или выберите папку.');
+    show('p', 'Добавьте чат или папку.');
     button('Настроить доступ', () => api('access')).className = 'primary';
+    button('Проверить подключение', () => api('check'));
   } else if (data.step === 'access') {
     heading('Доступ к чатам');
-    if (data.notice) show('p', data.notice);
-    show('p', 'Добавьте ссылку или выберите папку Telegram. ИИ сможет читать разрешённые чаты.');
+    if (data.notice && !data.retry_after) show('p', data.notice);
     show('p','Сообщения проходят через сервер владельца и выбранный вами ИИ-сервис. Переписки не сохраняются. Подключение на ваш риск. Отключить можно в любой момент');
-    show('p', 'Администратор сервера технически может получить доступ к данным.');
-    show('p', 'Для закрытого чата вставьте ссылку на сообщение t.me/c/…');
+    show('p', 'Администратор сервера может получить доступ к данным.');
+    show('p', 'Закрытый чат: t.me/c/…');
     const link = show('input', '', {type:'text', placeholder:'Ссылка t.me/… или @имя', ariaLabel:'Ссылка на чат'});
     button('Добавить чат', () => api('link_add', link.value.trim())).className = 'primary';
     for (const chat of data.chats ?? []) {
@@ -116,7 +140,7 @@ function render(data) {
       show('button', 'Убрать', {onclick:()=>api('peer_remove', chat.id)}, row);
     }
     show('p', 'Папки Telegram');
-    show('p', 'Новые чаты папки автоматически доступны ИИ. Удаление из всех выбранных папок закроет доступ, если чат не добавлен отдельно.');
+    show('p', 'ИИ видит все чаты папки, пока они в ней или добавлены отдельно.');
     for (const folder of data.folders ?? []) {
       const row = show('p', folder.name + ' ');
       show('button', folder.enabled ? '✓ Подключено · отключить' : 'Подключить',
@@ -128,36 +152,39 @@ function render(data) {
     button('Готово', () => api('status'));
   } else if (data.step === 'link_search') {
     heading('Поиск чата');
-    show('p', data.notice || 'Ищем чат в вашем Telegram.');
+    show('p', data.retry_after ? 'Поиск приостановлен.' : data.notice || 'Ищем чат в вашем Telegram.');
     button('Продолжить поиск', () => api('link_more')).className = 'primary';
     button('Назад', () => api('access'));
+  } else if (data.step === 'check') {
+    heading('Проверка подключения');
+    show('p', data.telegram ? '✓ Telegram подключён' : 'Войдите в Telegram.');
+    show('p', data.chat === 'ok' ? '✓ Чат доступен' : 'Добавьте чат или папку.');
+    show('p', data.ai_connected ? '✓ Доступ ИИ разрешён' : 'Подключите ИИ.');
+    button('Назад', () => api('status'));
   } else if (data.step === 'connected' || data.step === 'login_closed') {
     const linked = data.step === 'connected';
     if (data.oauth) {
       heading(linked ? 'Разрешить чтение?' : 'Подключить MCP?');
       show('p', data.oauth.domain + (linked ? ' запрашивает доступ к выбранным вами чатам.' :
-        ' сможет читать только те чаты, которые вы позже подключите и разрешите. Сейчас список пуст.'));
-      show('p', 'Сравните число ниже с числом в окне подключения. Они должны совпадать.');
+        ' получит доступ только к чатам, которые вы разрешите позже.'));
+      show('p', 'Сравните число с окном ИИ.');
       show('p', data.oauth.code, {className:'challenge'});
-      show('p', 'Это не код входа в Telegram. Вводить его никуда не нужно.');
+      show('p', 'Это не код входа в Telegram. Не вводите его.');
       button(linked ? 'Разрешить' : 'Подключить', () => api('decision', true)).className = 'primary';
       button('Отклонить', () => api('decision', false));
       return;
     }
     if (data.request_expired) {
       heading('Запрос завершён');
-      show('p', 'Проверьте исходное окно. Если подключение не завершилось, начните его там заново.');
+      show('p', 'Вернитесь в окно ИИ и начните заново.');
       closed();
       return;
     }
     heading(linked ? 'Telegram подключён' : 'Доступ к пилоту открыт');
-    if (!linked) show('p', 'Коннектор можно добавить в Perplexity уже сейчас. Чаты пока недоступны.');
-    show('code', data.mcp_url);
-    button('Скопировать', async () => {
-      try { await navigator.clipboard.writeText(data.mcp_url); messages.textContent = 'URL скопирован.'; }
-      catch { messages.textContent = 'Выделите адрес и скопируйте вручную.'; }
-    });
-    if (linked) button('Настроить доступ', () => api('access'));
+    if (!linked) show('p', 'Чаты пока недоступны.');
+    const address=show('code', data.mcp_url);
+    button('Скопировать', () => copy(data.mcp_url,address));
+    if (linked) { button('Настроить доступ', () => api('access')); button('Проверить подключение', () => api('check')); example(); }
     for (const connection of data.connections ?? []) {
       const row = show('p', connection.name + ' ');
       show('button','Отключить',{onclick:()=>api('detach',connection.id)},row);
@@ -193,7 +220,7 @@ function render(data) {
   await api('status');
 })().catch(() => {
   messages.dataset.busy = 'false';
-  messages.textContent = 'Откройте приглашение от владельца в Telegram. Если вы пришли из ИИ, затем вернитесь в исходное окно подключения.';
+  messages.textContent = 'Откройте Mini App через бота.';
   if (app?.close) closed();
 });
 </script>

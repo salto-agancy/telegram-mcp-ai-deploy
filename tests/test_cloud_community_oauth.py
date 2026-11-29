@@ -107,6 +107,18 @@ def test_access_actions_require_signed_mini_app(community):
             assert response.status_code == 200 and response.json()["step"] == "access"
 
 
+@pytest.mark.asyncio
+async def test_connection_check_distinguishes_ai_grant_from_api_key():
+    mini = StubMini(ISSUER, "fixture", None, {1: {}})
+    mini.slot_step, mini.expected_key = "check", b"fixture"
+    mini.manage = lambda *args: {"connections": [{"name": "API-ключ"}]}
+    result = await mini.action(1, b"fixture", 123, "", "check", None)
+    assert result["ai_connected"] is False
+    mini.manage = lambda *args: {"connections": [{"name": "client.example"}]}
+    result = await mini.action(1, b"fixture", 123, "", "check", None)
+    assert result["ai_connected"] is True
+
+
 def test_human_origin_can_authorize_but_cannot_register(community, monkeypatch):
     create_app, _, _ = community
     monkeypatch.setenv("CLOUD_TRUSTED_PROXY_IP", "192.0.2.1")
@@ -245,9 +257,16 @@ async def test_cimd_internal_addresses_are_not_dialled(monkeypatch):
         await cloud_cimd.fetch_document("https://client.example/metadata.json")
 
 def test_removed_login_paths(community):
+    import base64
+
     create_app, _, _ = community
     with TestClient(create_app(), base_url=ISSUER) as http:
-        page = http.get("/app").text
+        response = http.get("/app")
+        assert len(response.content) <= 14000
+        page = response.text
+        script = page.partition('<script>')[2].partition('</script>')[0]
+        digest = base64.b64encode(hashlib.sha256(script.encode()).digest()).decode()
+        assert f"'sha256-{digest}'" in response.headers['content-security-policy']
         assert "requestContact" in page
         assert "не записываются на диск" in page
         assert "Это не код входа в Telegram" in page
@@ -272,7 +291,10 @@ def test_connector_before_telegram_login(community, tmp_path):
             assert rpc("initialize", protocolVersion="2025-06-18", capabilities={}, clientInfo={"name":"test","version":"1"})["serverInfo"]
             assert {t["name"] for t in rpc("tools/list")["tools"]} == {"list_chats", "get_messages"}
             assert rpc("tools/call", name="list_chats", arguments={})["structuredContent"] == {"chats": []}
+            assert rpc("tools/call", name="list_chats", arguments={"query": "test", "limit": 5})["structuredContent"] == {
+                "chats": [], "has_more": False, "next_cursor": None}
             assert rpc("tools/call", name="get_messages", arguments={"chat_id": 42, "query": "example"})["isError"]
+            assert rpc("tools/call", name="get_messages", arguments={"chat_id": 42, "include_source": True})["isError"]
             assert not slot.encrypted.path.exists()
             dashboard = mini_call(http, "status").json()
             assert dashboard["step"] == "phone"

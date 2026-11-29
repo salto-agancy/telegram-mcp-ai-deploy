@@ -33,6 +33,7 @@ from telethon.tl.types import (
     ChannelForbidden,
     ChatEmpty,
     ChatForbidden,
+    InputPeerChannel,
     PeerChannel,
     UserEmpty,
 )
@@ -104,6 +105,8 @@ class SlotTelegram(TelegramChat):
                   "selected": pending["selected"], "has_more": pending["has_more"]}
         if notice:
             result["notice"] = notice
+        if pending.get("retry_at", 0) > time.monotonic():
+            result["retry_after"] = math.ceil(pending["retry_at"] - time.monotonic())
         return result
 
     async def load_choices(self, state, pending):
@@ -161,19 +164,19 @@ class SlotTelegram(TelegramChat):
             return {"step": "access", "folders": folders, "chats": chats}
 
         async def view():
-            def offline(notice):
+            def offline(notice, retry_after=0):
                 return {"step": "access", "folders": [{"id": i, "name": "Папка " + i, "enabled": True}
                         for i in state.get("folders", {})], "chats": [{"id": i, "name": "Чат " + i}
-                        for i in state["peers"]], "notice": notice}
+                        for i in state["peers"]], "notice": notice, "retry_after": retry_after}
 
             remaining = math.ceil(self.access_retry_at - time.monotonic())
             if remaining > 0:
-                return offline(f"Telegram попросил подождать ещё {remaining} сек.")
+                return offline(f"Telegram попросил подождать ещё {remaining} сек.", remaining)
             try:
                 return await self.run(state, snapshot)
             except FloodWaitError as exc:
                 self.access_retry_at = time.monotonic() + exc.seconds
-                notice = f"Telegram попросил подождать {exc.seconds} сек. Затем обновите список."
+                return offline(f"Telegram попросил подождать {exc.seconds} сек. Затем обновите список.", exc.seconds)
             except (OSError, RPCError):
                 notice = "Telegram временно недоступен. Обновите список позже."
             return offline(notice)
@@ -183,7 +186,7 @@ class SlotTelegram(TelegramChat):
             return await view()
         remaining = math.ceil(self.access_retry_at - time.monotonic())
         if remaining > 0 and action in {"folder_add", "link_add", "link_more"}:
-            return {"error": f"Telegram попросил подождать ещё {remaining} сек."}
+            return {"error": f"Telegram попросил подождать ещё {remaining} сек.", "retry_after": remaining}
         if action in {"folder_add", "folder_remove"}:
             if action == "folder_remove" and str(value) in state.get("folders", {}):
                 del state["folders"][str(value)]
@@ -234,7 +237,7 @@ class SlotTelegram(TelegramChat):
         if action in {"link_add", "link_more"} and pending and pending.get("step") == "link_search":
             remaining = math.ceil(pending.get("retry_at", 0) - time.monotonic())
             if remaining > 0:
-                return {"step": "link_search", "notice": f"Telegram попросил подождать ещё {remaining} сек."}
+                return {"step": "link_search", "notice": f"Telegram попросил подождать ещё {remaining} сек.", "retry_after": remaining}
             async def page(client):
                 return await client.get_dialogs(limit=50, **pending.get("offset", {}))
             try:
@@ -242,7 +245,7 @@ class SlotTelegram(TelegramChat):
             except FloodWaitError as exc:
                 pending["retry_at"] = time.monotonic() + exc.seconds
                 self.access_retry_at = pending["retry_at"]
-                return {"step": "link_search", "notice": f"Telegram попросил подождать {exc.seconds} сек."}
+                return {"step": "link_search", "notice": f"Telegram попросил подождать {exc.seconds} сек.", "retry_after": exc.seconds}
             for dialog in dialogs:
                 if str(dialog.id) == pending["target"] and dialog.input_entity:
                     self.readable_peer(dialog.entity, private=True)
@@ -267,8 +270,10 @@ class SlotTelegram(TelegramChat):
         action, user = data["action"], data["user_id"]
         value = data.get("value")
 
-        def error(message, status):
+        def error(message, status, retry_after=0):
             result = {"error": message}
+            if retry_after:
+                result["retry_after"] = retry_after
             if self.pending and self.pending.get("user") == user and self.pending.get("step") == "authenticated":
                 result["step"] = "authenticated"
             return JSONResponse(result, status_code=status)
@@ -286,7 +291,7 @@ class SlotTelegram(TelegramChat):
         except FloodWaitError as exc:
             self.access_retry_at = time.monotonic() + exc.seconds
             minutes = max(1, math.ceil(exc.seconds / 60))
-            return error(f"Telegram попросил подождать {minutes} мин. Повторите позже.", 429)
+            return error(f"Telegram попросил подождать {minutes} мин. Повторите позже.", 429, exc.seconds)
         except (OSError, RPCError):
             return error("Telegram временно недоступен. Попробуйте позже.", 502)
         except (ValueError, InvalidTag):
@@ -297,6 +302,9 @@ class SlotTelegram(TelegramChat):
         pending = self.pending if self.pending and self.pending["user"] == user else None
         if state and state["user"] != user:
             raise ValueError
+        remaining = math.ceil(self.access_retry_at - time.monotonic())
+        if remaining > 0 and action in {"phone", "code", "password", "check"}:
+            return {"error": f"Telegram попросил подождать ещё {remaining} сек.", "retry_after": remaining}
         if action == "status":
             if pending:
                 result = {"step": pending["step"]}
@@ -304,6 +312,10 @@ class SlotTelegram(TelegramChat):
                     return self.choice_page(pending)
                 return result
             return {"step": ("connected" if state["peers"] or state.get("folders") else "authenticated") if state else "phone"}
+        if action == "check":
+            if not state:
+                return {"step": "check", "telegram": False, "chat": "none"}
+            return await self.check_connection(state)
         if action == "delete":
             if state:
                 try:
@@ -349,6 +361,35 @@ class SlotTelegram(TelegramChat):
         if not pending or pending["step"] != action or action not in {"phone", "code", "password"}:
             raise ValueError
         return await self.sign_in(pending, action, value, key)
+
+    async def check_connection(self, state):
+        async def probe(client):
+            me = await client.get_me()
+            if me is None or me.id != state["user"]:
+                return {"step": "check", "telegram": False, "chat": "none"}
+            peer = self.decode_peer(next(iter(state["peers"].values()))) if state["peers"] else None
+            folders = await selected_folders(client, state.get("folders", {})) if peer is None else []
+            if peer is None:
+                for folder in folders:
+                    peers = getattr(folder, "pinned_peers", []) + getattr(folder, "include_peers", [])
+                    if peers:
+                        peer = peers[0]
+                        break
+            if peer is None and folders:
+                defaults = {}
+                async for dialog in client.iter_dialogs():
+                    for folder in folders:
+                        if await folder_matches(client, folder, dialog, defaults, state["user"]):
+                            peer = utils.get_input_peer(dialog.input_entity)
+                            break
+                    if peer is not None:
+                        break
+            if peer is None:
+                return {"step": "check", "telegram": True, "chat": "none"}
+            await client.get_messages(peer, limit=1)
+            return {"step": "check", "telegram": True, "chat": "ok"}
+
+        return await self.run(state, probe)
 
     async def sign_in(self, pending, action, value, key):
         client = pending["client"]
@@ -417,27 +458,52 @@ class SlotTelegram(TelegramChat):
                 await client.disconnect()
         raise OSError("Telegram retry exhausted")
 
-    async def list_chats(self, key):
+    async def list_chats(self, key, query="", limit=None, cursor=None):
+        paginated = limit is not None or cursor is not None
+        page_size, offset = limit or 20, cursor or 0
+
+        def output(items):
+            if not paginated:
+                return items
+            more = len(items) > page_size
+            return {"chats": items[:page_size], "has_more": more,
+                    "next_cursor": offset + page_size if more else None}
+
         async with self.lock:
             if not self.encrypted.path.exists():
-                return []
+                return output([])
             state = self.state(key)
             allowed = state["peers"]
             if not allowed and not state.get("folders"):
-                return []
+                return output([])
 
             async def names(client):
                 folders = await selected_folders(client, state.get("folders", {}))
                 peers = {i: self.decode_peer(encoded) for i, encoded in allowed.items()}
                 for folder in folders:
                     peers.update(peer_map(getattr(folder, "pinned_peers", []) + getattr(folder, "include_peers", []), state["user"]))
-                result = {}
+                result, seen, matched = [], set(), 0
+
+                def append(chat_id, title):
+                    nonlocal matched
+                    if chat_id in seen:
+                        return False
+                    seen.add(chat_id)
+                    title = title or ""
+                    if query.casefold() not in title.casefold():
+                        return False
+                    matched += 1
+                    if matched > offset:
+                        result.append({"chat_id": int(chat_id), "title": title})
+                    return paginated and len(result) > page_size
+
                 for chat_id, peer in peers.items():
                     try:
                         entity = await client.get_entity(peer)
                     except ValueError:
                         continue
-                    result[chat_id] = {"chat_id": int(chat_id), "title": utils.get_display_name(entity)}
+                    if append(chat_id, utils.get_display_name(entity)):
+                        return output(result)
                 dynamic = any(any(getattr(folder, flag, False) for flag in
                                   ("contacts", "non_contacts", "groups", "broadcasts", "bots")) for folder in folders)
                 if dynamic:
@@ -445,13 +511,14 @@ class SlotTelegram(TelegramChat):
                     async for dialog in client.iter_dialogs():
                         for folder in folders:
                             if await folder_matches(client, folder, dialog, defaults, state["user"]):
-                                result[str(dialog.id)] = {"chat_id": dialog.id, "title": dialog.name}
+                                if append(str(dialog.id), dialog.name):
+                                    return output(result)
                                 break
-                return list(result.values())
+                return output(result)
 
             return await self.run(state, names)
 
-    async def messages(self, key, chat_id, query, limit, cursor):
+    async def messages(self, key, chat_id, query, limit, cursor, include_source=False):
         async with self.lock:
             if not self.encrypted.path.exists():
                 raise ToolError("Доступ к чатам ещё не настроен. Чтение сообщений закрыто.")
@@ -484,6 +551,12 @@ class SlotTelegram(TelegramChat):
                     raise ToolError("Этот чат не разрешён. Измените доступ в Telegram.")
                 rows = await client.get_messages(peer, limit=limit + 1, search=query or None, offset_id=cursor or 0)
                 page = [{"id": row.id, "text": (row.message or "")[:1500]} for row in rows[:limit]]
+                if include_source:
+                    for item, row in zip(page, rows, strict=False):
+                        date = getattr(row, "date", None)
+                        item["date"] = date.isoformat() if date else None
+                        item["url"] = (f"https://t.me/c/{peer.channel_id}/{row.id}"
+                                       if isinstance(peer, InputPeerChannel) else None)
                 more = len(rows) > limit
                 return {"messages": page, "has_more": more, "next_cursor": page[-1]["id"] if more else None}
 
@@ -504,13 +577,20 @@ def slot_backend(telegram):
             raise ToolError("Сессия заблокирована. Откройте Mini App и проверьте подключение.") from None
         except UnauthorizedError:
             raise ToolError("Сессия Telegram отозвана. Подключитесь заново через Mini App.") from None
+        except FloodWaitError as exc:
+            raise ToolError(f"Telegram попросил подождать {exc.seconds} сек. Повторите позже.") from None
         except (RPCError, OSError):
             raise ToolError("Telegram временно недоступен. Повторите запрос позже.") from None
 
     @server.tool(annotations=readonly)
-    async def list_chats() -> dict:
-        """List Telegram chats that the user has allowed this service to read."""
-        return {"chats": await invoke(telegram.list_chats)}
+    async def list_chats(
+        query: Annotated[str, Field(max_length=128)] = "",
+        limit: Annotated[int, Field(ge=1, le=100)] | None = None,
+        cursor: Annotated[int, Field(ge=0, le=1000000)] | None = None,
+    ) -> dict:
+        """List allowed chats. Filter by title with query; use limit and next_cursor for pages."""
+        result = await invoke(telegram.list_chats, query, limit, cursor)
+        return result if isinstance(result, dict) else {"chats": result}
 
     @server.tool(annotations=readonly)
     async def get_messages(
@@ -518,9 +598,10 @@ def slot_backend(telegram):
         query: str = "",
         limit: Annotated[int, Field(ge=1, le=20)] = 10,
         cursor: Annotated[int, Field(ge=1)] | None = None,
+        include_source: bool = False,
     ) -> dict:
-        """Read or search one allowed chat. Pass next_cursor to read the next page."""
-        return await invoke(telegram.messages, chat_id, query, limit, cursor)
+        """Read/search one allowed chat. Use next_cursor for more; include_source adds date and Telegram link."""
+        return await invoke(telegram.messages, chat_id, query, limit, cursor, include_source)
 
     async def health(request):
         return Response(status_code=200)

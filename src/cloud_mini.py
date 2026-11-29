@@ -76,6 +76,7 @@ class MiniApp:
 
     async def page(self, request):
         html = Path(__file__).with_name("cloud_mini.html").read_text(encoding="utf-8")
+        html = "\n".join(line.lstrip(" \t") for line in html.split("\n"))
         script = html.partition("<script>")[2].partition("</script>")[0]
         script_hash = base64.b64encode(hashlib.sha256(script.encode()).digest()).decode()
         csp = f"default-src 'none'; connect-src 'self'; style-src 'unsafe-inline'; script-src https://telegram.org 'sha256-{script_hash}'; base-uri 'none'"
@@ -128,11 +129,14 @@ class MiniApp:
 
     async def action(self, slot, key, user, start_param, action, value):
         management = {"api_key", "detach", "decision"}
-        if action not in {"status", "phone", "code", "password", "chats", "edit", "more", "delete",
+        if action not in {"status", "phone", "code", "password", "chats", "edit", "more", "delete", "check",
                           "access", "folders", "folder_add", "folder_remove", "peer_remove", "link_add", "link_more"} | management:
             raise ValueError
         reply = await self.call(slot, key, "/setup", {"action": "status" if action in management else action, "user_id": user, "value": value})
         result = reply.json()
+        if action == "check" and result.get("step") == "check" and self.manage:
+            connections = self.manage(slot, user, key, "status", None).get("connections", [])
+            result["ai_connected"] = any(c.get("name") != "API-ключ" for c in connections)
         if action == "delete" and result.get("step") == "deleted":
             if self.manage:
                 self.manage(slot, user, key, action, value)
